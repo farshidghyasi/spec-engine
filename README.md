@@ -228,7 +228,7 @@ python3 -m unittest discover -s tests      # spec-state behaviour + spec-loop.sh
 python3 tests/check_plugin.py              # versions, agent/skill/CLI/workflow references, hooks, evals
 shellcheck scripts/*.sh scripts/hooks/*.sh scripts/lib/*.sh
 claude plugin validate .                   # manifest
-claude plugin eval . --trust-plugin        # evals/*: smoke cases graded by an LLM judge (costs tokens)
+claude plugin eval . --trust-plugin --scaffold --allow-tools Bash Write --judge-model sonnet   # evals/* (costs tokens)
 ```
 
 ## Lineage

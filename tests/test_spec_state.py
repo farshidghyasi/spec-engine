@@ -463,9 +463,9 @@ class SpecStateTest(unittest.TestCase):
         Path(".claude/specs/demo/tasks.md").write_text(late.replace("- **Covers**: US-2", "- **Covers**: US-1"))
         self.ss("sync-tasks", "demo")
         r = self.ss("validate", "demo", ok=False)
-        self.assertIn("T-3 changes schema/contract file(s) db/migrations/0002_orders.sql in wave 1", r.stdout)
-        self.assertIn("depends on non-schema task(s) T-1", r.stdout)
-        self.assertIn("after T-1", r.stdout)
+        self.assertIn("T-3 changes schema/contract file(s) db/migrations/0002_orders.sql but runs in wave 1, after T-1. "
+                      "Schema tasks must run first: remove its dependency on T-1 and make T-1 depend on T-3 instead.", r.stdout)
+        self.assertEqual(r.stdout.count("ERROR"), 1)
         ok = late.replace("### T-3: Orphan util\n\n- **Status**: pending\n- **Wave**: 0\n- **Wired**: pending\n- **Dependencies**: T-1",
                           "### T-3: Orphan util\n\n- **Status**: pending\n- **Wave**: 0\n- **Wired**: pending\n- **Dependencies**: none")
         Path(".claude/specs/demo/tasks.md").write_text(ok)
@@ -610,6 +610,52 @@ jobs:
         self.ss("decide", "pos", "withdraw", "OD-1")
         r = self.ss("decisions", "pos-refunds", "--check", ok=False)
         self.assertIn("withdrawn decision OD-1", r.stdout)
+
+    def test_migrate_decisions_from_old_tables(self):
+        self.make_spec()
+        self.ss("phase", "demo", "validated")
+        Path(".claude/specs/demo/requirements.md").write_text(
+            "# R\n\n## Owner decisions\n\n| ID | Decision | Status |\n|----|----------|--------|\n"
+            "| OD-1 | Prices include VAT | approved |\n| ~~OD-2~~ | ~~Orders can be confidential~~ | withdrawn |\n"
+            "\n## Planner defaults\n\n- **PD-1**: Soft-delete orders\n- PD-2 — Lists keep filters\n"
+            "\n## Open questions\n\n| OQ-1 | Who can void? | open |\n| OD-3 |  |\n"
+            "\n### US-1: Orders\n\n1. WHEN x (OD-1) THE SYSTEM SHALL y\n")
+        out = self.ss("migrate-decisions", "demo", "--dry-run").stdout
+        self.assertIn("would import 5: OD-1, OD-2, PD-1, PD-2, OQ-1", out)
+        self.assertIn("could not parse", out)
+        self.assertIn("OD-3", out)
+        self.assertFalse(Path(".claude/specs/demo/decisions.json").exists())
+        self.ss("migrate-decisions", "demo")
+        ds = {d["id"]: d for d in json.loads(self.ss("decisions", "demo", "--json").stdout)}
+        self.assertEqual({k: v["status"] for k, v in ds.items()},
+                         {"OD-1": "approved", "OD-2": "withdrawn", "PD-1": "approved", "PD-2": "approved", "OQ-1": "proposed"})
+        self.assertEqual(ds["OD-2"]["text"], "Orders can be confidential")
+        self.assertIn("requirements.md:7", ds["OD-1"]["source"])
+        self.assertIn("already in decisions.json", self.ss("migrate-decisions", "demo").stdout)
+        self.ss("decisions", "demo", "--check", ok=False)  # OD-3 is referenced but undefined
+
+    def test_schema_patterns_are_configurable(self):
+        self.ss("init", "demo")
+        late = TASKS_MD.replace("- **Files**: src/util.ts", "- **Files**: src/entities/order.entity.ts")
+        Path(".claude/specs/demo/tasks.md").write_text(late.replace("- **Covers**: US-2", "- **Covers**: US-1"))
+        self.ss("sync-tasks", "demo")
+        self.ss("validate", "demo")  # not a schema path by default
+        self.ss("set", "demo", "parallel.schema_patterns", '["\\\\.entity\\\\.ts$"]')
+        self.assertIn("T-3 changes schema/contract file(s) src/entities/order.entity.ts but runs in wave 1", self.ss("validate", "demo", ok=False).stdout)
+
+    def test_ci_local_matrix_first_combination(self):
+        self.make_spec()
+        Path(".github/workflows").mkdir(parents=True)
+        Path(".github/workflows/ci.yml").write_text(
+            "jobs:\n  t:\n    strategy:\n      matrix:\n        node: [20, 22]\n        db: ['pg']\n"
+            "    env:\n      LABEL: node-${{ matrix.node }}\n    defaults:\n      run:\n        working-directory: sub\n"
+            "    steps:\n      - run: echo \"$LABEL ${{ matrix.db }}\" > out.txt\n      - run: echo ${{ secrets.X }}\n")
+        Path("sub").mkdir()
+        out = self.ss("ci-local", "demo").stdout
+        self.assertIn("matrix: node=20, db=pg", out)
+        self.assertEqual(Path("sub/out.txt").read_text().strip(), "node-20 pg")
+        self.assertIn("skip 2", out)
+        self.assertIn("secrets.X", out)
 
 if __name__ == "__main__":
     unittest.main()

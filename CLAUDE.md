@@ -23,7 +23,7 @@ scripts/spec-loop.sh         Headless loop: one fresh `claude -p` per wave, real
 scripts/spec-exec.sh         = spec-loop.sh --max-iterations 1 ;  scripts/spec-team.sh = spec-loop.sh --team
 scripts/hooks/               Plugin hook scripts (commit-gate, stop-gate, session-start) wired in hooks/hooks.json
 workflows/wave.js, verify.js Workflow-tool scripts: implementer fan-out per wave; testers + reviewer
-evals/                       `claude plugin eval` smoke cases (prompt.md + graders/*.md)
+evals/                       `claude plugin eval` cases (prompt.md + graders/*.md; case.yaml + fixture.sh seed a spec)
 templates/                   Spec scaffolding filled by `spec-state init`
 tests/                       unittest suite for spec-state + check_plugin.py consistency checks (run in CI)
 ```
@@ -41,7 +41,9 @@ tests/                       unittest suite for spec-state + check_plugin.py con
 - Agent fan-out goes through the Workflow tool (`workflows/*.js`, plain JS, no filesystem or Date APIs,
   schema-validated returns). Skills keep an Agent-tool fallback. Skills with side effects set
   `disable-model-invocation: true`.
-- Validate with `claude plugin validate .`; `claude plugin eval .` runs `evals/`.
+- Validate with `claude plugin validate .`. Run `evals/` with
+  `claude plugin eval . --scaffold --allow-tools Bash Write --trust-plugin --judge-model sonnet --runs 2`
+  (the default Haiku judge is too noisy for these rubrics).
 - `tasks.md` is the human-readable source of task structure; `state.json` is derived from it by
   `spec-state sync-tasks` and holds runtime fields (status, wired, failures, tokens). Agents never edit
   Status/Wired by hand.

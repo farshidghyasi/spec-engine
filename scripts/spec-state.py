@@ -452,7 +452,7 @@ def cmd_validate(a) -> None:
             target = wire.split("—")[0].split(" - ")[0].strip().strip("`")
             if target and target not in task_files(t):
                 errors.append(f"{tid}: Wire into target '{target}' is not in its Files list")
-    errors += schema_order_errors(tasks, waves)
+    errors += schema_order_errors(tasks, waves, get_path(state, "parallel.schema_patterns"))
     errors += decision_ref_errors(name)
     if errors:
         print("\n".join("ERROR: " + e for e in errors))
@@ -1579,6 +1579,69 @@ def decision_ref_errors(name: str) -> list[str]:
     return errs
 
 
+MIGRATE_ROW_RE = re.compile(r"^\s*(?:\|\s*|[-*]\s+)(?:~~)?\**((?:OD|PD|OQ)-\d+)\**(?:~~)?\**\s*(?:\||:|—|-)\s*(.+)$")
+MIGRATE_STATUS = {"approved": "approved", "accepted": "approved", "decided": "approved", "resolved": "approved",
+                  "answered": "approved", "rejected": "rejected", "withdrawn": "withdrawn", "superseded": "superseded",
+                  "proposed": "proposed", "open": "proposed", "pending": "proposed"}
+
+
+def cmd_migrate_decisions(a) -> None:
+    """Best-effort import of OD/PD/OQ tables and bullets from an older spec's markdown into decisions.json."""
+    name = resolve_spec(a.spec)
+    ds = load_decisions(name)
+    have = {d["id"] for d in ds}
+    phase = load_state(name).get("phase")
+    made, skipped, unparsed = [], [], []
+    for rel in ("requirements.md", "design.md", "evidence/brief.md", "evidence/threat-model.md"):
+        p = spec_dir(name) / rel
+        if not p.exists():
+            continue
+        for i, line in enumerate(p.read_text().splitlines(), 1):
+            ids = DECISION_REF.findall(line)
+            if not ids:
+                continue
+            m = MIGRATE_ROW_RE.match(line)
+            if not m:
+                # a reference in prose, not a definition; only report lines that look like definitions
+                if re.match(r"^\s*(\||[-*]\s)", line) and line.strip().split()[0].strip("|-*~ ") in ids:
+                    unparsed.append(f"{rel}:{i}: {line.strip()[:100]}")
+                continue
+            did = m.group(1)
+            if did in have:
+                skipped.append(did)
+                continue
+            cells = [c.strip().strip("*").strip() for c in m.group(2).strip().strip("|").split("|")] if line.lstrip().startswith("|") else [m.group(2).strip()]
+            text = next((c for c in cells if c and c.lower() not in MIGRATE_STATUS), "")
+            if not text or set(text) <= set("-: "):
+                unparsed.append(f"{rel}:{i}: {line.strip()[:100]}")
+                continue
+            low = line.lower()
+            status = next((MIGRATE_STATUS[c.lower()] for c in cells if c.lower() in MIGRATE_STATUS), None)
+            if "~~" in line or "withdrawn" in low:
+                status = "withdrawn"
+            kind = {"OD": "owner", "PD": "planner_default", "OQ": "open_question"}[did[:2]]
+            if status is None:
+                # past the design gate, unanswered defaults were accepted by proceeding
+                status = "approved" if kind == "owner" or (kind == "planner_default" and phase) else "proposed"
+            extra = [c for c in cells if c and c != text and c.lower() not in MIGRATE_STATUS]
+            d = new_decision(ds, kind, {"id": did, "text": text.replace("~~", ""), "status": status,
+                                        "source": f"migrated from {rel}:{i}"}, "owner (migrated)" if status != "proposed" else None, None)
+            if extra:
+                d["rationale"] = " | ".join(extra)[:500]
+            have.add(did)
+            made.append(did)
+    if made and not a.dry_run:
+        save_decisions(name, ds)
+        state = load_state(name)
+        append_log(state, "decisions_migrated", details=", ".join(made))
+        save_state(name, state)
+    print(f"{'would import' if a.dry_run else 'imported'} {len(made)}: {', '.join(made) or '-'}")
+    if skipped:
+        print(f"already in decisions.json: {', '.join(sorted(set(skipped)))}")
+    if unparsed:
+        print("could not parse (add these with `decide add`):\n" + "\n".join("  " + u for u in unparsed))
+
+
 def cmd_decisions(a) -> None:
     name = resolve_spec(a.spec)
     ds = load_decisions(name)
@@ -1764,25 +1827,34 @@ SCHEMA_FILE_RE = re.compile(
     r"|(^|/)(contracts?|shared/types)(/|\.)|(^|/)models\.py$")
 
 
-def schema_order_errors(tasks: dict[str, dict], waves: dict[str, int]) -> list[str]:
+def schema_order_errors(tasks: dict[str, dict], waves: dict[str, int], extra: list[str] | None = None) -> list[str]:
     """Schema, migration and shared-contract tasks must come first: they may only depend on other such
-    tasks, and no earlier-wave task may build on the same story before them."""
-    # ponytail: path heuristics; make the pattern configurable if a project's layout defeats it
-    is_schema = {tid: any(SCHEMA_FILE_RE.search(f) for f in task_files(t)) for tid, t in tasks.items()}
+    tasks, and no earlier-wave task may build on the same story before them. `extra` adds project regexes
+    (state parallel.schema_patterns)."""
+    rxs = [SCHEMA_FILE_RE] + [re.compile(x) for x in extra or []]
+
+    def schema_file(f: str) -> bool:
+        return any(rx.search(f) for rx in rxs)
+
+    is_schema = {tid: any(schema_file(f) for f in task_files(t)) for tid, t in tasks.items()}
     errs = []
     for tid, t in tasks.items():
         if not is_schema[tid] or waves[tid] == 0:
             continue
-        files = [f for f in task_files(t) if SCHEMA_FILE_RE.search(f)]
+        files = [f for f in task_files(t) if schema_file(f)]
         blockers = [d for d in task_deps(t) if not is_schema.get(d)]
-        if blockers:
-            errs.append(f"{tid} changes schema/contract file(s) {', '.join(files)} in wave {waves[tid]} because it depends "
-                        f"on non-schema task(s) {', '.join(blockers)}: drop those dependencies so it runs first")
         early = [o for o, ot in tasks.items() if waves[o] < waves[tid] and not is_schema[o]
                  and set(task_stories(ot)) & set(task_stories(t))]
+        if not blockers and not early:
+            continue
+        fix = []
+        if blockers:
+            fix.append(f"remove its dependency on {', '.join(blockers)}")
         if early:
-            errs.append(f"{tid} changes schema/contract file(s) {', '.join(files)} in wave {waves[tid]}, after "
-                        f"{', '.join(early)} built on the same stories: move {tid} to an earlier wave")
+            fix.append(f"make {', '.join(early)} depend on {tid} instead")
+        errs.append(f"{tid} changes schema/contract file(s) {', '.join(files)} but runs in wave {waves[tid]}, after "
+                    f"{', '.join(sorted(set(blockers) | set(early), key=tid_key))}. Schema tasks must run first: "
+                    + " and ".join(fix) + ".")
     return errs
 
 
@@ -1977,18 +2049,39 @@ def parse_yaml(text: str):
 EXPR_RE = re.compile(r"\$\{\{\s*([^}]+?)\s*\}\}")
 
 
-def ci_env(*layers) -> tuple[dict, list[str]]:
+def ci_expand(text: str, env: dict, matrix: dict) -> tuple[str, list[str]]:
+    """Substitute ${{ env.X }} and ${{ matrix.X }}; anything else (secrets, github, steps) is left and reported."""
+    left = []
+
+    def sub(m):
+        expr = m.group(1)
+        if expr.startswith("env.") and expr[4:] in env:
+            return env[expr[4:]]
+        if expr.startswith("matrix.") and expr[7:] in matrix:
+            return str(matrix[expr[7:]])
+        left.append(expr)
+        return m.group(0)
+
+    return EXPR_RE.sub(sub, text), left
+
+
+def ci_env(*layers, matrix: dict | None = None) -> tuple[dict, list[str]]:
     env, unresolved = {}, []
     for layer in layers:
         for k, v in (layer or {}).items():
-            v = str(v)
-            for expr in EXPR_RE.findall(v):
-                if expr.startswith("env."):
-                    v = v.replace("${{ " + expr + " }}", env.get(expr[4:], "")).replace("${{" + expr + "}}", env.get(expr[4:], ""))
-                else:
-                    unresolved.append(f"{k}: ${{{{ {expr} }}}}")
+            v, left = ci_expand(str(v), env, matrix or {})
+            unresolved += [f"{k}: ${{{{ {x} }}}}" for x in left]
             env[str(k)] = v
     return env, unresolved
+
+
+def ci_matrix(job: dict) -> dict:
+    """First combination of strategy.matrix (lists take their first value; include/exclude ignored)."""
+    # ponytail: one combination only; loop over the product if a project needs every cell locally
+    m = (job.get("strategy") or {}).get("matrix") or {}
+    if not isinstance(m, dict):
+        return {}
+    return {k: (v[0] if isinstance(v, list) and v else v) for k, v in m.items() if k not in ("include", "exclude")}
 
 
 def cmd_ci_local(a) -> None:
@@ -2010,7 +2103,10 @@ def cmd_ci_local(a) -> None:
         for job_id, job in (doc.get("jobs") or {}).items():
             if a.job and job_id not in a.job or not isinstance(job, dict):
                 continue
-            env, unresolved = ci_env(doc.get("env"), job.get("env"))
+            matrix = ci_matrix(job)
+            if matrix:
+                print(f"[{job_id}] matrix: {', '.join(f'{k}={v}' for k, v in matrix.items())} (first combination)")
+            env, unresolved = ci_env(doc.get("env"), job.get("env"), matrix=matrix)
             for sname, svc in (job.get("services") or {}).items():
                 for pm in (svc or {}).get("ports") or []:
                     host = str(pm).split(":")[0]
@@ -2033,14 +2129,14 @@ def cmd_ci_local(a) -> None:
                 if "run" not in step:
                     print(f"[{job_id}] skip {i}: uses {step.get('uses')}")
                     continue
-                senv, un = ci_env(env, step.get("env"))
+                senv, un = ci_env(env, step.get("env"), matrix=matrix)
                 unresolved += un
-                cmd = str(step["run"])
+                cmd, left = ci_expand(str(step["run"]), senv, matrix)
                 if a.skip and (re.search(a.skip, cmd) or re.search(a.skip, str(step.get("name", "")))):
                     print(f"[{job_id}] skip {i}: {label} (--skip)")
                     continue
-                if EXPR_RE.search(cmd):
-                    print(f"[{job_id}] skip {i}: {label} (uses ${{{{ }}}} expressions)")
+                if left:
+                    print(f"[{job_id}] skip {i}: {label} (needs {', '.join(sorted(set(left)))})")
                     continue
                 if a.dry_run:
                     print(f"[{job_id}] would run {i}: {label}")
@@ -2049,7 +2145,8 @@ def cmd_ci_local(a) -> None:
                 ran += 1
                 r = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd], capture_output=True, text=True,
                                    env={**os.environ, "CI": "true", "GITHUB_ACTIONS": "true", **senv},
-                                   cwd=step.get("working-directory") or None, timeout=a.timeout)
+                                   cwd=step.get("working-directory") or (job.get("defaults") or {}).get("run", {}).get("working-directory") or None,
+                                   timeout=a.timeout)
                 log.append(f"$ {cmd}\nexit={r.returncode}\n{(r.stdout + r.stderr)[-20000:]}")
                 if r.returncode != 0:
                     failed.append(f"{wf.name}:{job_id}: step {i} '{label}' exit {r.returncode}\n{(r.stdout + r.stderr)[-1500:]}")
@@ -2238,6 +2335,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--recommended"); p.add_argument("--consequence", help="what changes if rejected"); p.add_argument("--answer", help="resolution of an open question")
     p.add_argument("--note"); p.add_argument("--except", dest="except_", nargs="*", default=[]); p.add_argument("--file", help="import: JSON list of decisions")
     p = add("decisions", cmd_decisions, help="list the decision log; --check validates references in spec files"); p.add_argument("--status", choices=DECISION_STATUSES); p.add_argument("--json", action="store_true"); p.add_argument("--check", action="store_true"); p.add_argument("--render", action="store_true", help="regenerate decisions.md")
+    p = add("migrate-decisions", cmd_migrate_decisions, help="best-effort import of OD/PD/OQ tables from an older spec"); p.add_argument("--dry-run", action="store_true")
     p = add("decision-impact", cmd_decision_impact, spec=False, help="where a decision is referenced, and the tasks covering those stories"); p.add_argument("spec"); p.add_argument("id")
     add("gate-sheet", cmd_gate_sheet, help="one-page design-gate sheet of proposed decisions by risk area")
     p = add("risk", cmd_risk, help="risk tier per story (**Risk**: in requirements.md) and per task"); p.add_argument("--record", action="store_true", help="record the tiers in the decision log")
