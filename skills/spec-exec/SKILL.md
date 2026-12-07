@@ -28,7 +28,7 @@ verification, review and commit. Resumable; `state.json` carries the position.
 ## Procedure
 
 1. Read `${CLAUDE_PLUGIN_ROOT}/references/execution-core.md` and follow it literally.
-2. Run Step 0, then Steps 1-4 exactly once (one `$SS batch` result, all of its groups).
+2. Run Step 0, then Steps 1-4 exactly once (one `$SS wave-start` … `$SS wave-commit` cycle).
 3. Run Step 5. If tasks remain, say so and suggest `/spec-exec` again or `/spec-loop`.
 
 Never call AskUserQuestion. Decisions are logged with `$SS log`.

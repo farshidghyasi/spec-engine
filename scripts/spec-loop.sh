@@ -102,10 +102,12 @@ for ((i = 1; i <= MAX_ITERATIONS; i++)); do
   echo ""
   echo "=== iteration $i/$MAX_ITERATIONS ==="
 
+  T0=$SECONDS
   set +e
   claude "${CLAUDE_FLAGS[@]}" "$PROMPT" > "$OUT"
   RC=$?
   set -e
+  ELAPSED=$((SECONDS - T0))
 
   # surface the assistant's final text and account real token usage
   TOKENS="$(python3 - "$OUT" <<'PY'
@@ -123,7 +125,7 @@ if d.get("is_error"):
     print("claude reported is_error=true", file=sys.stderr)
 PY
 )"
-  $SS tokens-add "$SPEC_NAME" "${TOKENS:-0}" --iteration >/dev/null
+  $SS tokens-add "$SPEC_NAME" "${TOKENS:-0}" --iteration --phase execute --agent "claude -p" --seconds "$ELAPSED" >/dev/null
 
   if [[ $RC -ne 0 ]]; then
     CRASHES=$((CRASHES + 1))
@@ -132,6 +134,10 @@ PY
     STATE_BACKUP="$(mktemp)"; cp "$SPEC_DIR/state.json" "$STATE_BACKUP"
     git reset -q --hard "$HEAD_BEFORE"
     cp "$STATE_BACKUP" "$SPEC_DIR/state.json"; rm -f "$STATE_BACKUP"
+    # a wave the crashed session opened goes back to pending (worktrees, files, statuses)
+    if [[ "$($SS get "$SPEC_NAME" execution.current_batch)" != "[]" ]]; then
+      $SS wave-rollback "$SPEC_NAME" || true
+    fi
     $SS log "$SPEC_NAME" iteration_failed --details "exit $RC, rolled back to $HEAD_BEFORE" || true
     [[ $CRASHES -ge 2 ]] && { echo "Stopping: 2 consecutive crashes." >&2; break; }
     continue

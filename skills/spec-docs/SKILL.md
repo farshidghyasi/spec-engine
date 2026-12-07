@@ -22,3 +22,9 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 2. Output dir defaults to `.claude/specs/<spec>/docs/`.
 3. Dispatch `spec-documenter` with the spec files and the output dir.
 4. List the generated documents, then `$SS phase <spec> documented`.
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase docs --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

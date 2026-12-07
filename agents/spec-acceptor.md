@@ -43,7 +43,7 @@ For each user story in requirements.md, map every EARS acceptance criterion to:
 For each acceptance criterion:
 - Is there at least one completed task that implements it?
 - Is the implementing task wired (`Wired: yes` or `n/a`)? Tasks with `Wired: pending` are NOT done.
-- The orchestrator already ran `spec-state verify-wired --all` (see the wiring audit in your input and `evidence/wiring-wave-*.md`). Treat any FAIL there as a WIRING GAP. Additionally, for UI components, verify they are rendered, not just imported:
+- The orchestrator already ran `spec-state verify-wired --all` (see the wiring audit in your input and `tasks.<id>.wiring` in state.json). Treat any FAIL there as a WIRING GAP. Additionally, for UI components, verify they are rendered, not just imported:
   ```bash
   # Step 1: Import check — is it imported anywhere?
   grep -r "import.*ExportName" --include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx" src/ | grep -v "<defining_file>"
@@ -96,7 +96,7 @@ Add a "Security Verification" section to `acceptance.md` with this structure:
 
 THE SYSTEM SHALL NOT mark the implementation ACCEPTED if:
 - Any `[security]` or `[threat-model]` criterion has no implementing task
-- Any completed wave is missing `evidence/reviews/wave-N.md` or `evidence/wiring-wave-N.md`
+- Any completed wave is missing `evidence/reviews/wave-N.md`, or a completed task has no `wiring` result in state.json (unless `wired: n/a`)
 
 ### Step 3: Verify Non-Functional Requirements
 

@@ -38,3 +38,9 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 
 Never call AskUserQuestion. The only decision in this command is the security gate, and it is
 expressed through `--force`.
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase ship --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

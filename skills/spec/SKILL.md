@@ -6,6 +6,7 @@ disable-model-invocation: true
 allowed-tools:
   - Read
   - Write
+  - Edit
   - Glob
   - Grep
   - Bash
@@ -50,16 +51,28 @@ Use AskUserQuestion in 2-3 rounds:
 3. Non-functional and context: performance, accessibility, scale, explicit non-goals. Read the
    relevant existing code to learn architecture and conventions.
 
-Collect everything into a structured brief.
+Collect everything into a structured brief. Record every decision the owner states as it is made,
+quoting them as the source (nothing else records owner decisions):
+
+```
+$SS decide <spec> add --kind owner --text "<decision>" --area <money|security|data|ux|other> --source "<round N: quote>"
+```
+
+If the user supplies a written brief, record its decisions the same way.
+
+**Telemetry**: after every agent dispatch in this skill, record it with the usage the Agent tool reports:
+`$SS tokens-add <spec> <total_tokens> --phase <plan|threat-model|consensus|tasks> --agent <agent> --model <opus|sonnet> --seconds <duration>`.
 
 ### 4. Requirements and design (spec-planner, Opus)
 
 Dispatch `spec-planner` with: feature name and spec dir, the full brief, codebase context, the preset
 (labelled "customize, do not copy"), relevant lessons, and "write requirements.md and design.md; do not
-ask questions".
+ask questions". Save the `DECISIONS_JSON` block of its reply to `<spec dir>/run/planner-decisions.json`
+and run `$SS decide <spec> import --file <that file>` (on an id clash, renumber and re-import).
 
 ### 5. Threat model (always on)
 
+Run it after the planner has returned, never at the same time: both edit requirements.md.
 Dispatch `spec-threat-modeler` with the spec dir and the contents of requirements.md and design.md. It
 writes `evidence/threat-model.md` and appends `[threat-model]` criteria to requirements.md. Afterwards:
 `$SS set <spec> security.threat_model_status completed` and `$SS log <spec> threat_model_complete`.
@@ -75,10 +88,24 @@ to design.md".
 
 ### 6. Human gate (mandatory)
 
-Read design.md and present: components, key decisions, data models, API contracts, risks, and the
-"Injected Criteria" from `evidence/threat-model.md` (ask approve/reject per criterion; on reject remove
-it from requirements.md and `$SS log <spec> threat_model_criterion_rejected --details "<text>"`).
-Then AskUserQuestion: Approve and continue / Request changes (back to step 4 with feedback) / Cancel.
+Present, compactly: components, data models, API contracts, risks, the "Injected Criteria" from
+`evidence/threat-model.md`, and the output of `$SS gate-sheet <spec>` (every proposed default with its
+recommended answer and what changes if rejected, grouped by risk area). Then:
+
+1. AskUserQuestion, one question: "Approve all defaults" / "Approve all except…" (the owner types ids
+   in Other) / "Request changes" / "Cancel". Record it in one call:
+   `$SS decide <spec> approve-all --except <ids> --source "design gate"` (never covers open questions), and
+   `$SS decide <spec> reject <ids> --source "design gate"` for the exceptions.
+2. Open questions (`$SS decisions <spec> --status proposed`, kind open_question): ask them via
+   AskUserQuestion, at most 4 per call, as many calls as needed, money and security first; the
+   recommended answer is the first option. Record each: `$SS decide <spec> approve OQ-n --answer "<answer>" --source "design gate"`.
+3. Threat-model criteria: one multi-select question for the ones to reject; remove those from
+   requirements.md and `$SS log <spec> threat_model_criterion_rejected --details "<text>"`.
+4. Rejected defaults or answers that change the design: for each id, `$SS decision-impact <spec> <id>`,
+   then re-dispatch `spec-planner` with only those sections and the decision ("edit only these
+   sections"). Re-run `$SS gate-sheet` only if the planner proposed new defaults.
+5. `$SS decisions <spec> --check` must pass. "Request changes" goes back to step 4 with the feedback;
+   "Cancel" stops.
 
 ### 7. Verified interface registry
 
@@ -104,5 +131,5 @@ $SS phase <spec> spec
 ### 9. Summary
 
 Show: user stories (user-stated vs `[inferred]`), task count and wave breakdown (from `$SS summary`),
-key decisions, risks, the gates configured (or "edit init.sh"), and next steps:
+decision counts (`$SS decisions <spec>`), risks, the gates configured (or "edit init.sh"), and next steps:
 `/spec-validate`, then `/spec-loop` (or `/spec-exec`, `/spec-team`).

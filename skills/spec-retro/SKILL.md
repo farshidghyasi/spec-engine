@@ -47,3 +47,9 @@ Lessons about deprecated fields or schema blast radius get `"enforceable": true`
 These lessons are read by `/spec` and `/spec-brainstorm`.
 
 7. `$SS phase <spec> retro`.
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase retro --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

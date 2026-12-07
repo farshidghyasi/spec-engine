@@ -164,7 +164,8 @@ class SpecStateTest(unittest.TestCase):
         st = self.state()
         self.assertEqual(st["tasks"]["T-2"]["wired"], "yes")
         self.assertEqual(st["tasks"]["T-3"]["wired"], "pending")
-        self.assertTrue(Path(".claude/specs/demo/evidence/wiring-wave-1.md").exists())
+        self.assertFalse(st["tasks"]["T-3"]["wiring"]["pass"])
+        self.assertIn("greet", st["tasks"]["T-2"]["wiring"]["usages"])
         self.assertIn("wired_downgraded", [e["event"] for e in st["audit_log"]])
         r = self.ss("complete", "demo", ok=False)
         self.assertIn("T-3", r.stdout)
@@ -255,6 +256,179 @@ class SpecStateTest(unittest.TestCase):
         self.ss("log", "demo", "wave_started", "--wave", "0", "--details", "x")
         self.assertEqual(self.state()["audit_log"][-1]["wave"], 0)
 
+
+    # ------------------------------------------------------------ wave runner
+
+    def commit_all(self, msg):
+        subprocess.run(["git", "add", "-A"], check=True)
+        subprocess.run(["git", "commit", "-q", "-m", msg], check=True)
+
+    def test_wave_runner_end_to_end(self):
+        subprocess.run(["git", "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "config", "user.name", "t"], check=True)
+        self.make_spec()
+        init = Path(".claude/specs/demo/init.sh")
+        init.write_text(init.read_text() + '\ngates=("test:true")\n')
+        self.commit_all("spec")
+        run = Path(".claude/specs/demo/run")
+
+        Path("stray.txt").write_text("x")
+        r = self.ss("wave-start", "demo", ok=False)
+        self.assertIn("stray.txt", r.stdout)
+        os.remove("stray.txt")
+
+        # wave 0: T-1 runs in the main tree and leaves its work uncommitted (the T-4 failure mode)
+        self.ss("wave-start", "demo")
+        wargs = json.loads((run / "wave-0-args.json").read_text())
+        self.assertEqual(wargs["groups"], [["T-1"]])
+        self.assertIn("### T-1: Shared types", wargs["tasks"]["T-1"]["block"])
+        self.assertNotIn("T-2", wargs["tasks"]["T-1"]["block"])
+        self.assertTrue(wargs["fullSpec"])  # first wave carries the full spec
+        self.assertEqual(self.state()["tasks"]["T-1"]["status"], "in_progress")
+        self.assertEqual(self.ss("wave-start", "demo", ok=False).returncode, 3)  # resume detection
+        Path("src").mkdir()
+        Path("src/types.ts").write_text("export interface Greeting { text: string }\n")
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+        (run / "wave-0-results.json").write_text(json.dumps([{"task": "T-1", "failed": False, "committed": False,
+            "branch": "", "worktree": top, "files_changed": ["src/types.ts"], "notes": "Greeting type"}]))
+        self.ss("wave-finish", "demo")
+        out = self.ss("wave-commit", "demo").stdout
+        self.assertIn("wave 0 — T-1", out)
+        status = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout
+        self.assertEqual(status, "?? .claude/specs/demo/run/\n")  # everything but the scratch dir is committed
+        st = self.state()
+        self.assertEqual(st["tasks"]["T-1"]["status"], "completed")
+        self.assertEqual(st["tasks"]["T-1"]["summary"], "Greeting type")
+
+        # wave 1: T-2 in its own worktree (merged), T-3 fails
+        self.ss("wave-start", "demo")
+        wargs = json.loads((run / "wave-1-args.json").read_text())
+        self.assertEqual(wargs["groups"], [["T-2", "T-3"]])
+        self.assertIn("Greeting type", wargs["summary"])
+        self.assertIn("-> Greeting", wargs["manifest"])
+        wt_parent = tempfile.TemporaryDirectory()
+        wt = Path(wt_parent.name) / "wt-T2"
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "impl-T-2", str(wt)], check=True)
+        (wt / "src/service.ts").write_text("export function greet(): string { return 'hi' }\n")
+        (wt / "src/app.ts").write_text("import { greet } from './service';\nconsole.log(greet());\n")
+        (wt / "tests").mkdir()
+        (wt / "tests/service.test.ts").write_text("// test\n")
+        subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "feat: T-2"], check=True)
+        (run / "wave-1-results.json").write_text(json.dumps([
+            {"task": "T-2", "failed": False, "committed": True, "branch": "impl-T-2", "worktree": str(wt),
+             "files_changed": ["src/service.ts", "src/app.ts"], "notes": "greet service"},
+            {"task": "T-3", "failed": True, "committed": False, "files_changed": [], "notes": "could not do it"}]))
+        out = self.ss("wave-finish", "demo").stdout
+        self.assertIn("merged: T-2", out)
+        self.assertIn("T-3 (could not do it)", out)
+        self.ss("wave-finish", "demo")  # idempotent re-run
+        self.assertFalse(wt.exists())
+        self.ss("wave-commit", "demo")
+        st = self.state()
+        self.assertEqual((st["tasks"]["T-2"]["status"], st["tasks"]["T-2"]["wired"]), ("completed", "yes"))
+        self.assertTrue(st["tasks"]["T-2"]["wiring"]["pass"])
+        self.assertEqual((st["tasks"]["T-3"]["status"], st["tasks"]["T-3"]["failures"]), ("failed", 1))
+        self.assertEqual(st["execution"]["current_batch"], [])
+        wt_parent.cleanup()
+
+        # retry of T-3 is rolled back cleanly
+        self.ss("wave-start", "demo")
+        Path("src/util.ts").write_text("export const half = 1;\n")
+        Path("src/types.ts").write_text("broken\n")
+        self.ss("wave-rollback", "demo")
+        self.assertFalse(Path("src/util.ts").exists())
+        self.assertIn("Greeting", Path("src/types.ts").read_text())
+        st = self.state()
+        self.assertEqual(st["tasks"]["T-3"]["status"], "pending")
+        self.assertIn("wave_rolled_back", [e["event"] for e in st["audit_log"]])
+
+        # wiring failure is reported with a debugger instruction, then wave-commit --fail closes it
+        self.ss("wave-start", "demo")
+        Path("src/util.ts").write_text("export const half = 1;\n")
+        (run / "wave-1-results.json").write_text(json.dumps([{"task": "T-3", "failed": False, "committed": False,
+            "branch": "", "worktree": top, "files_changed": ["src/util.ts"]}]))
+        r = self.ss("wave-finish", "demo", ok=False)
+        self.assertIn("wiring failed: T-3", r.stdout)
+        self.assertIn("spec-debugger", r.stdout)
+        self.ss("wave-commit", "demo", "--fail", "T-3")
+        self.assertEqual(self.state()["tasks"]["T-3"]["failures"], 2)
+
+    # ------------------------------------------------------------ telemetry
+
+    def test_tokens_add_records_dispatches_and_timing_reports_them(self):
+        self.make_spec()
+        self.ss("tokens-add", "demo", "1200", "--phase", "plan", "--agent", "spec-planner", "--model", "opus", "--seconds", "300")
+        self.ss("tokens-add", "demo", "800", "--phase", "execute", "--agent", "spec-implementer", "--wave", "0", "--seconds", "90")
+        self.ss("log", "demo", "wave_started", "--wave", "0")
+        self.ss("log", "demo", "wave_completed", "--wave", "0")
+        self.ss("phase", "demo", "validated")
+        st = self.state()
+        self.assertEqual(st["execution"]["total_tokens"], 2000)
+        self.assertEqual(st["execution"]["dispatches"][0]["agent"], "spec-planner")
+        out = self.ss("timing", "demo").stdout
+        self.assertIn("validated", out)
+        self.assertIn("wave 0", out)
+        self.assertIn("spec-planner", out)
+        self.assertLess(out.index("spec-planner"), out.index("spec-implementer"))  # slowest first
+
+    # ------------------------------------------------------------ decision log
+
+    def test_decision_log_gate_and_withdrawal(self):
+        self.make_spec()
+        d = Path(".claude/specs/demo")
+        self.assertEqual(self.ss("decide", "demo", "add", "--text", "Orders can be confidential", "--source", "brief").stdout.strip(), "OD-1")
+        Path("pd.json").write_text(json.dumps([
+            {"kind": "planner_default", "text": "Refunds reverse the journal entry", "area": "money",
+             "recommended": "reverse", "consequence": "manual journal edits"},
+            {"kind": "planner_default", "id": "PD-2", "text": "List views remember filters", "area": "ux"},
+            {"kind": "open_question", "text": "Max discount without manager?", "area": "money", "recommended": "10%"}]))
+        self.assertIn("PD-1, PD-2, OQ-1", self.ss("decide", "demo", "import", "--file", "pd.json").stdout)
+        self.assertNotEqual(self.ss("decide", "demo", "add", "--kind", "planner_default", "--text", "x", "--area", "nope", ok=False).returncode, 0)
+
+        sheet = self.ss("gate-sheet", "demo").stdout
+        self.assertLess(sheet.index("## money"), sheet.index("## ux"))
+        self.assertIn("if rejected: manual journal edits", sheet)
+        self.assertIn("[?] **OQ-1**", sheet)
+
+        # one owner reply approves everything except PD-2; the open question is answered separately
+        self.ss("decide", "demo", "approve-all", "--except", "PD-2", "--source", "design gate")
+        self.assertEqual(json.loads(self.ss("decisions", "demo", "--json", "--status", "proposed").stdout)[1]["id"], "OQ-1")
+        self.assertIn("need --answer", self.ss("decide", "demo", "approve", "OQ-1", ok=False).stderr)
+        self.ss("decide", "demo", "approve", "OQ-1", "--answer", "5%", "--source", "design gate")
+        ds = {x["id"]: x for x in json.loads(self.ss("decisions", "demo", "--json").stdout)}
+        self.assertEqual(ds["PD-1"]["status"], "approved")
+        self.assertEqual(ds["PD-1"]["decided_by"], "owner")
+        self.assertTrue(ds["PD-1"]["decided_at"])
+        self.assertEqual(ds["PD-2"]["status"], "proposed")
+        self.assertEqual(ds["OQ-1"]["resolution"], "5%")
+        self.assertIn("Answer: 5%", (d / "decisions.md").read_text())
+
+        # spec files reference ids; withdrawing one names exactly the places to edit
+        req = d / "requirements.md"
+        req.write_text("# Requirements\n\n### US-1: Orders\n\n1. WHEN an order is confidential (OD-1) THE SYSTEM SHALL hide it\n"
+                       "2. WHEN refunding (PD-1) THE SYSTEM SHALL reverse\n\n### US-2: Lists\n\n1. Filters per PD-2\n")
+        self.ss("decisions", "demo", "--check")
+        out = self.ss("decide", "demo", "withdraw", "OD-1", "--note", "there is no confidential order").stdout
+        self.assertIn("requirements.md:5 [US-1: Orders]", out)
+        out = self.ss("decision-impact", "demo", "OD-1").stdout
+        self.assertIn("covered by tasks: T-1", out)
+        self.assertIn("T-2", out)
+        self.assertNotIn("T-3", out)  # covers US-2 only
+        r = self.ss("validate", "demo", ok=False)
+        self.assertIn("withdrawn decision OD-1", r.stdout)
+        self.assertEqual(self.ss("decisions", "demo", "--check", ok=False).returncode, 1)
+        req.write_text(req.read_text().replace("(OD-1)", "(~~OD-1~~)"))
+        self.ss("validate", "demo")
+        self.assertIn("~~OD-1~~", (d / "decisions.md").read_text())
+
+        # supersede links both ways; unknown references fail validation
+        new = self.ss("decide", "demo", "supersede", "PD-1", "--text", "Refunds post a credit note").stdout.splitlines()[0]
+        self.assertEqual(new, "PD-3")
+        ds = {x["id"]: x for x in json.loads(self.ss("decisions", "demo", "--json").stdout)}
+        self.assertEqual((ds["PD-1"]["status"], ds["PD-1"]["superseded_by"], ds["PD-3"]["supersedes"]), ("superseded", "PD-3", "PD-1"))
+        req.write_text(req.read_text().replace("(PD-1)", "(PD-3)") + "\nsee PD-9\n")
+        self.assertIn("unknown decision PD-9", self.ss("validate", "demo", ok=False).stdout)
 
 if __name__ == "__main__":
     unittest.main()

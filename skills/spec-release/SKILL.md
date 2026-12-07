@@ -30,3 +30,9 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
    and a reproducibility manifest from state.json (plugin version, model versions, git SHA range).
 4. `--tag`: create the git tag (`--version-bump` picks the increment). `--release`: `gh release create`.
 5. `$SS phase <spec> released`.
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase release --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

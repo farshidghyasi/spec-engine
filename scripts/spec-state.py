@@ -431,6 +431,7 @@ def cmd_validate(a) -> None:
             target = wire.split("—")[0].split(" - ")[0].strip().strip("`")
             if target and target not in task_files(t):
                 errors.append(f"{tid}: Wire into target '{target}' is not in its Files list")
+    errors += decision_ref_errors(name)
     if errors:
         print("\n".join("ERROR: " + e for e in errors))
         sys.exit(1)
@@ -487,10 +488,9 @@ def current_wave_index(state: dict) -> int:
     return int(get_path(state, "execution.current_wave") or 0)
 
 
-def cmd_batch(a) -> None:
-    """Pending tasks of the current wave, partitioned into parallel groups by file ownership."""
-    name = resolve_spec(a.spec)
-    state = load_state(name)
+def compute_batch(name: str, state: dict, no_parallel: bool) -> dict:
+    """Pending tasks of the current wave, partitioned into parallel groups by file ownership.
+    Advances execution.current_wave past finished waves (saved)."""
     tasks = state.get("tasks") or {}
     if not tasks:
         die("no tasks in state.json (run sync-tasks)")
@@ -500,8 +500,7 @@ def cmd_batch(a) -> None:
         in_wave = {tid: t for tid, t in tasks.items() if t.get("wave") == w}
         max_wave = max(t.get("wave", 0) for t in tasks.values())
         if not in_wave and w > max_wave:
-            print(json.dumps({"done": True}))
-            return
+            return {"done": True}
         pending = {tid: t for tid, t in in_wave.items()
                    if t.get("status") not in terminal or (t["status"] == "completed" and t.get("wired") == "pending")}
         if pending:
@@ -509,7 +508,7 @@ def cmd_batch(a) -> None:
         state["execution"]["current_wave"] = w + 1
         save_state(name, state)
     shared = set(get_path(state, "parallel.shared_files") or [])
-    max_par = 1 if a.no_parallel else int(get_path(state, "parallel.max_parallel_agents") or 3)
+    max_par = 1 if no_parallel else int(get_path(state, "parallel.max_parallel_agents") or 3)
     sequential = [tid for tid, t in pending.items() if shared & set(t.get("files", [])) or t.get("failures", 0) >= 1]
     groups: list[list[str]] = []
     owned: list[set[str]] = []
@@ -527,8 +526,14 @@ def cmd_batch(a) -> None:
         if not placed:
             groups.append([tid])
             owned.append(set(files))
-    print(json.dumps({"done": False, "wave": current_wave_index(state), "groups": groups,
-                      "sequential": sequential, "max_parallel": max_par}, indent=2))
+    return {"done": False, "wave": current_wave_index(state), "groups": groups,
+            "sequential": sequential, "max_parallel": max_par}
+
+
+def cmd_batch(a) -> None:
+    name = resolve_spec(a.spec)
+    b = compute_batch(name, load_state(name), a.no_parallel)
+    print(json.dumps(b) if b["done"] else json.dumps(b, indent=2))
 
 
 def cmd_set_task(a) -> None:
@@ -627,13 +632,12 @@ def cmd_verify_wired(a) -> None:
     state = load_state(name)
     tasks = state.get("tasks") or {}
     if a.task:
-        ids = [a.task]
+        ids = a.task
     elif a.all:
         ids = [tid for tid, t in tasks.items() if t.get("status") == "completed"]
     else:
         ids = [tid for tid, t in tasks.items() if t.get("wave") == current_wave_index(state)]
-    label = "all" if a.all else str(current_wave_index(state))
-    report = [f"# Wiring Evidence: wave {label} ({now()})", ""]
+    report = [f"# Wiring Evidence ({now()})", ""]
     failed = []
     all_sources = source_files()
     for tid in ids:
@@ -668,6 +672,9 @@ def cmd_verify_wired(a) -> None:
                     except OSError:
                         pass
         wired = bool(hits)
+        if a.apply:
+            t["wiring"] = {"pass": wired, "checked_at": now(), "exports": exports,
+                           "usages": {k: v[:3] for k, v in hits.items()}}
         report.append(f"## {tid}: {'PASS' if wired else 'FAIL'}")
         report.append(f"- exports: {json.dumps(exports)}")
         report.append(f"- usages outside task/tests: {json.dumps(hits)}")
@@ -683,9 +690,6 @@ def cmd_verify_wired(a) -> None:
                            details=f"{len(hits)} exports used" if wired else "0 usages found")
         if not wired:
             failed.append(tid)
-    evid = spec_dir(name) / "evidence" / f"wiring-wave-{label}.md"
-    evid.parent.mkdir(parents=True, exist_ok=True)
-    evid.write_text("\n".join(report) + "\n")
     if a.apply:
         save_state(name, state)
     print("\n".join(report))
@@ -694,12 +698,10 @@ def cmd_verify_wired(a) -> None:
         sys.exit(1)
 
 
-def cmd_manifest(a) -> None:
+def manifest_text(state: dict) -> str:
     """Import manifest: exports from files of completed tasks (for agent prompts)."""
-    name = resolve_spec(a.spec)
-    state = load_state(name)
     seen = set()
-    print("== Import Manifest (from completed tasks) ==")
+    out = ["== Import Manifest (from completed tasks) =="]
     for tid, t in (state.get("tasks") or {}).items():
         if t.get("status") != "completed":
             continue
@@ -711,20 +713,31 @@ def cmd_manifest(a) -> None:
             if p.is_file() and not is_test_path(p):
                 ex = extract_exports(p)
                 if ex:
-                    print(f"{f}  ({tid})")
-                    for nm in ex:
-                        print(f"  -> {nm}")
+                    out.append(f"{f}  ({tid})")
+                    out += [f"  -> {nm}" for nm in ex]
+    return "\n".join(out)
+
+
+def cmd_manifest(a) -> None:
+    print(manifest_text(load_state(resolve_spec(a.spec))))
+
+
+def summary_text(name: str, state: dict) -> str:
+    tasks = state.get("tasks") or {}
+    done = [t for t in tasks.values() if t["status"] == "completed"]
+    out = [f"spec={name} phase={state.get('phase')} wave={current_wave_index(state)} "
+           f"tasks={len(done)}/{len(tasks)} completed"]
+    for tid, t in tasks.items():
+        line = f"  {tid} w{t['wave']} {t['status']} wired={t['wired']} fails={t.get('failures', 0)} files={','.join(t.get('files', []))}"
+        if t.get("summary"):
+            line += f"  -- {t['summary']}"
+        out.append(line)
+    return "\n".join(out)
 
 
 def cmd_summary(a) -> None:
     name = resolve_spec(a.spec)
-    state = load_state(name)
-    tasks = state.get("tasks") or {}
-    done = [t for t in tasks.values() if t["status"] == "completed"]
-    print(f"spec={name} phase={state.get('phase')} wave={current_wave_index(state)} "
-          f"tasks={len(done)}/{len(tasks)} completed")
-    for tid, t in tasks.items():
-        print(f"  {tid} w{t['wave']} {t['status']} wired={t['wired']} fails={t.get('failures', 0)} files={','.join(t.get('files', []))}")
+    print(summary_text(name, load_state(name)))
 
 
 def cmd_complete(a) -> None:
@@ -911,6 +924,10 @@ def cmd_tokens_add(a) -> None:
     ex["iteration"] = int(ex.get("iteration") or 0) + (1 if a.iteration else 0)
     ex["last_iteration_at"] = now()
     ex.setdefault("started_at", ex["last_iteration_at"])
+    if a.phase or a.agent:
+        rec = {"at": now(), "phase": a.phase, "agent": a.agent, "model": a.model, "wave": a.wave,
+               "tokens": a.n, "seconds": a.seconds}
+        ex.setdefault("dispatches", []).append({k: v for k, v in rec.items() if v is not None})
     save_state(name, state)
     print(f"total_tokens={ex['total_tokens']}")
 
@@ -953,9 +970,623 @@ def cmd_exec_end(a) -> None:
     if marker.exists():
         marker.unlink()
     state = load_state(name)
-    state.setdefault("execution", {})["current_batch"] = []
-    append_log(state, "execution_ended")
+    # an open wave (current_batch) is kept so `wave-start` can offer to finish or roll it back
+    append_log(state, "execution_ended", details="open wave kept: " + ", ".join(get_path(state, "execution.current_batch") or [])
+               if get_path(state, "execution.current_batch") else None)
     save_state(name, state)
+
+
+# ---------------------------------------------------------------- wave runner
+
+def git_run(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+def dirty_files() -> list[str]:
+    """Uncommitted paths outside .claude/specs/ (tracked changes and untracked files)."""
+    out = git_run("status", "--porcelain", "--untracked-files=all").stdout
+    paths = [line[3:].strip().strip('"') for line in out.splitlines() if line.strip()]
+    return [p for p in paths if not p.startswith(".claude/specs/")]
+
+
+def tid_key(tid: str):
+    n = tid.split("-", 1)[-1]
+    return (0, int(n), "") if n.isdigit() else (1, 0, n)
+
+
+def task_block(name: str, tid: str) -> str:
+    lines = (spec_dir(name) / "tasks.md").read_text().splitlines()
+    out: list[str] = []
+    for line in lines:
+        m = TASK_HEAD_RE.match(line)
+        if out and (m or line.startswith("## ")):
+            break
+        if out or (m and m.group(1) == tid):
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+def run_dir(name: str) -> Path:
+    d = spec_dir(name) / "run"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def self_cmd(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(Path(__file__).resolve()), *args], capture_output=True, text=True)
+
+
+def resume_hint(name: str) -> str:
+    return f"resume: python3 {Path(__file__).resolve()} wave-start {name}   (or /spec-exec {name})"
+
+
+def cmd_wave_start(a) -> None:
+    """Open the next wave: guard the tree, mark tasks in_progress, write the Workflow args JSON."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+    ex = state.setdefault("execution", {})
+    if ex.get("current_batch"):
+        res = run_dir(name) / f"wave-{current_wave_index(state)}-results.json"
+        print(f"WAVE IN PROGRESS: wave {current_wave_index(state)} ({', '.join(ex['current_batch'])}).")
+        print(f"  finish it:   spec-state wave-finish {name}" + ("" if res.exists() else f"  (first save the Workflow results to {res})"))
+        print(f"  or undo it:  spec-state wave-rollback {name}")
+        sys.exit(3)
+    dirty = dirty_files()
+    if dirty and not a.allow_dirty:
+        print("UNCOMMITTED FILES outside .claude/specs/ (commit or stash them first, or pass --allow-dirty):")
+        print("\n".join("  " + d for d in dirty))
+        sys.exit(1)
+    b = compute_batch(name, state, a.no_parallel)
+    if b["done"]:
+        print(json.dumps({"done": True}))
+        return
+    w = b["wave"]
+    ids = [tid for g in b["groups"] for tid in g] + b["sequential"]
+    ex["current_batch"] = ids
+    ex["pre_wave_sha"] = git("rev-parse", "HEAD")
+    ex["finish_attempts"] = 0
+    tasks = state["tasks"]
+    for tid in ids:
+        tasks[tid]["status"] = "in_progress"
+        rewrite_task_field(name, tid, "Status", "in_progress")
+    append_log(state, "wave_started", wave=w, details=json.dumps({"groups": b["groups"], "sequential": b["sequential"]}))
+    save_state(name, state)
+    d = spec_dir(name)
+    first = not any(t.get("status") == "completed" for t in tasks.values())
+    retry = any(tasks[tid].get("failures", 0) for tid in ids)
+    full = "\n\n".join((d / f).read_text() for f in ("requirements.md", "design.md") if (d / f).exists()) if first or retry else ""
+    lessons = ""
+    lp = SPECS_DIR / "lessons.json"
+    if lp.exists():
+        try:
+            data = json.loads(lp.read_text())
+            # ponytail: newest 3 high/medium lessons; relevance ranking if this proves too blunt
+            picked = [x for x in data if x.get("severity") in ("high", "medium")][-3:]
+            lessons = "\n".join(f"- [{x.get('category')}] {x.get('lesson')}" for x in picked)
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    wargs = {
+        "spec": name, "wave": w, "groups": b["groups"], "sequential": b["sequential"],
+        "tasks": {tid: {"block": task_block(name, tid), "files": tasks[tid].get("files", []),
+                        "wireInto": parse_tasks_md(name)[tid]["fields"].get("wire into", "")} for tid in ids},
+        "summary": summary_text(name, state), "manifest": manifest_text(state),
+        "lessons": lessons, "fullSpec": full,
+    }
+    out = run_dir(name) / f"wave-{w}-args.json"
+    out.write_text(json.dumps(wargs, indent=2) + "\n")
+    print(f"wave {w}: {len(ids)} tasks, groups={b['groups']} sequential={b['sequential']}")
+    print(f"workflow args: {out}")
+    print(f"save the Workflow result array to: {run_dir(name) / f'wave-{w}-results.json'}")
+
+
+def cmd_wave_finish(a) -> None:
+    """Merge implementer branches, revert foreign shared-file edits, run post-merge commands,
+    gates and wiring. Idempotent: re-run it after each debugger fix."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+    ex = state.setdefault("execution", {})
+    ids = ex.get("current_batch") or []
+    if not ids:
+        die("no wave in progress (run wave-start)")
+    w = current_wave_index(state)
+    pre = ex.get("pre_wave_sha")
+    rpath = Path(a.results) if a.results else run_dir(name) / f"wave-{w}-results.json"
+    if not rpath.exists():
+        die(f"missing {rpath}: save the Workflow result array there first")
+    raw = json.loads(rpath.read_text())
+    results = {r["task"]: r for r in (raw.get("results", raw) if isinstance(raw, dict) else raw) if isinstance(r, dict) and "task" in r}
+    tasks = state["tasks"]
+    here = git("branch", "--show-current")
+    top = git("rev-parse", "--show-toplevel")
+    failed, merged, notes = [], [], []
+
+    def fail(tid: str, why: str) -> None:
+        tasks[tid]["status"] = "failed"
+        tasks[tid]["failures"] = tasks[tid].get("failures", 0) + 1
+        tasks[tid]["summary"] = f"FAILED: {why}"[:200]
+        rewrite_task_field(name, tid, "Status", "failed")
+        append_log(state, "task_failed", task_id=tid, wave=w, details=why[:300])
+        failed.append(f"{tid} ({why[:120]})")
+
+    # dependency order: same-wave tasks have no edges between them, so task-id order is used
+    for tid in sorted(ids, key=tid_key):
+        if tasks[tid].get("status") != "in_progress":
+            continue
+        r = results.get(tid)
+        if r is None:
+            fail(tid, "no implementer result")
+            continue
+        if r.get("failed") or not r.get("files_changed"):
+            fail(tid, r.get("notes") or "implementer reported failure or changed no files")
+            continue
+        br, wt = r.get("branch") or "", r.get("worktree") or ""
+        isolated = bool(br) and br != here and wt and Path(wt).resolve() != Path(top).resolve()
+        if isolated and git_run("rev-parse", "--verify", "--quiet", br).returncode == 0:
+            if not r.get("committed"):
+                fail(tid, f"work not committed in worktree {wt}")
+                git_run("worktree", "remove", "--force", wt)
+                continue
+            m = git_run("merge", "--no-edit", br)
+            if m.returncode != 0:
+                git_run("merge", "--abort")
+                fail(tid, f"merge conflict merging {br}; will re-run sequentially")
+                append_log(state, "merge_failed", task_id=tid, wave=w, details=(m.stdout + m.stderr)[-300:])
+                continue
+            git_run("worktree", "remove", "--force", wt)
+            git_run("branch", "-D", br)
+            merged.append(tid)
+        # non-isolated tasks may leave work uncommitted; wave-commit commits it
+        summ = (r.get("notes") or "").strip().splitlines()
+        tasks[tid]["summary"] = (summ[0] if summ else ", ".join(r.get("files_changed", [])))[:200]
+        missing = [f for f in tasks[tid].get("files", []) if not Path(f).exists()]
+        if missing:
+            fail(tid, "declared files missing: " + ", ".join(missing))
+    save_state(name, state)
+
+    changed = sorted(set(git("diff", "--name-only", pre).splitlines() if pre else []) | set(dirty_files()))
+    owned = {f for tid in ids for f in tasks[tid].get("files", [])}
+    for f in changed:
+        if f in set(get_path(state, "parallel.shared_files") or []) and f not in owned and pre:
+            git_run("checkout", pre, "--", f)
+            notes.append(f"reverted shared file {f} (no task in this wave owns it)")
+            append_log(state, "shared_file_reverted", wave=w, details=f)
+    problems: list[str] = []
+    for c in get_path(state, "parallel.post_merge_commands") or []:
+        r = subprocess.run(c, shell=True, capture_output=True, text=True, timeout=900)
+        if r.returncode != 0:
+            problems.append(f"post-merge command failed: {c}\n{(r.stdout + r.stderr)[-1500:]}")
+    save_state(name, state)
+
+    live = [tid for tid in ids if tasks[tid].get("status") == "in_progress"]
+    changed = [f for f in changed if Path(f).is_file()]
+    g = self_cmd("run-gates", name, "--wave", str(w), *(["--changed", *changed] if changed else []))
+    gate_out = g.stdout.strip()
+    if g.returncode != 0:
+        problems.append(f"gates failed (evidence in {spec_dir(name) / 'evidence/tests'}):\n{gate_out}")
+    wiring_fail = []
+    if live:
+        v = self_cmd("verify-wired", name, *live, "--apply")
+        state = load_state(name)
+        tasks = state["tasks"]
+        wiring_fail = [tid for tid in live if tasks[tid].get("wired") == "pending"]
+        if wiring_fail:
+            problems.append("wiring failed: " + ", ".join(wiring_fail) +
+                            " (see tasks.<id>.wiring in state.json and the task's 'Wire into' line)")
+    ex = state.setdefault("execution", {})
+    ex["finish_attempts"] = int(ex.get("finish_attempts") or 0) + (1 if problems else 0)
+    append_log(state, "wave_checked", wave=w, details=f"merged={merged} failed={len(failed)} problems={len(problems)}")
+    save_state(name, state)
+
+    print(f"== wave {w} finish ==")
+    print(f"merged: {', '.join(merged) or '-'}")
+    print(f"failed: {'; '.join(failed) or '-'}")
+    for n in notes:
+        print(n)
+    print(gate_out or "gates: none run")
+    if not problems:
+        print(f"\nOK. NEXT: review the wave (workflows/verify.js), then: spec-state wave-commit {name} [--fail T-x ...]")
+        return
+    print("\nPROBLEMS:\n" + "\n\n".join(problems))
+    if ex["finish_attempts"] <= 2:
+        print(f"\nNEXT: dispatch spec-debugger with the problems above (attempt {ex['finish_attempts']}/2), "
+              f"then re-run: spec-state wave-finish {name}")
+    else:
+        bad = wiring_fail or live
+        print(f"\nSTOP: 2 debugger attempts used. Commit what passes with: spec-state wave-commit {name} --fail {' '.join(bad)}"
+              f"\n      or undo the wave with: spec-state wave-rollback {name}\n{resume_hint(name)}")
+    sys.exit(1)
+
+
+def cmd_wave_commit(a) -> None:
+    """Finalize the open wave: completed / failed per task, clear the batch, one git commit."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+    ex = state.setdefault("execution", {})
+    ids = ex.get("current_batch") or []
+    if not ids:
+        die("no wave in progress")
+    w = current_wave_index(state)
+    tasks = state["tasks"]
+    forced = set(a.fail or [])
+    done, bad = [], []
+    for tid in sorted(ids, key=tid_key):
+        t = tasks[tid]
+        if t.get("status") != "in_progress":
+            if t.get("status") == "failed":
+                bad.append(tid)
+            continue
+        if tid in forced or t.get("wired") not in ("yes", "n/a"):
+            t["status"] = "failed"
+            t["failures"] = t.get("failures", 0) + 1
+            bad.append(tid)
+        else:
+            t["status"] = "completed"
+            done.append(tid)
+        rewrite_task_field(name, tid, "Status", t["status"])
+        append_log(state, "task_updated", task_id=tid, wave=w, details=f"status={t['status']} wired={t.get('wired')}")
+    ex["current_batch"] = []
+    ex["pre_wave_sha"] = None
+    ex["finish_attempts"] = 0
+    append_log(state, "wave_completed", wave=w, details=f"completed={done} failed={bad}")
+    save_state(name, state)
+    nxt = compute_batch(name, load_state(name), False)  # advances current_wave; must land in this commit
+    # run/ holds per-wave scratch (args duplicate the spec text); keep it out of history
+    git_run("add", "-A", "--", ".", f":(exclude){spec_dir(name)}/run")
+    msg = f"spec({name}): wave {w} — {', '.join(done) or 'no tasks completed'}" + (f" (failed: {', '.join(bad)})" if bad else "")
+    c = git_run("commit", "-q", "-m", msg)
+    if c.returncode != 0 and "nothing to commit" not in c.stdout + c.stderr:
+        die(f"git commit failed: {(c.stdout + c.stderr).strip()}")
+    print(msg)
+    print("all tasks finished: run spec-state complete " + name if nxt["done"] else f"next: spec-state wave-start {name}")
+
+
+def cmd_wave_rollback(a) -> None:
+    """Undo the open wave: hard reset to the pre-wave commit, keep state.json, tasks back to pending."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+    ex = state.setdefault("execution", {})
+    ids, pre = ex.get("current_batch") or [], ex.get("pre_wave_sha")
+    if not ids or not pre:
+        die("no wave in progress")
+    # only worktrees this wave's implementers reported; never guess at other worktrees
+    res = run_dir(name) / f"wave-{current_wave_index(state)}-results.json"
+    if res.exists():
+        raw = json.loads(res.read_text())
+        for r in (raw.get("results", raw) if isinstance(raw, dict) else raw):
+            wt, br = (r.get("worktree"), r.get("branch")) if isinstance(r, dict) else (None, None)
+            if wt and Path(wt).resolve() != Path(git("rev-parse", "--show-toplevel")).resolve():
+                git_run("worktree", "remove", "--force", wt)
+                if br:
+                    git_run("branch", "-D", br)
+    git_run("reset", "-q", "--hard", pre)
+    owned = sorted({f for tid in ids for f in state["tasks"][tid].get("files", [])})
+    if owned:  # an empty pathspec would clean the whole tree
+        git_run("clean", "-fq", "--", *owned)
+    for tid in ids:
+        state["tasks"][tid]["status"] = "pending"
+        rewrite_task_field(name, tid, "Status", "pending")
+    w = current_wave_index(state)
+    ex["current_batch"], ex["pre_wave_sha"], ex["finish_attempts"] = [], None, 0
+    append_log(state, "wave_rolled_back", wave=w, details=f"reset to {pre}")
+    save_state(name, state)
+    print(f"wave {w} rolled back to {pre}; tasks {', '.join(ids)} are pending\n{resume_hint(name)}")
+
+
+# ---------------------------------------------------------------- telemetry
+
+def cmd_timing(a) -> None:
+    """Where did the time go: phases and waves from the audit log, agents from execution.dispatches."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+
+    def ts(x: str) -> dt.datetime:
+        return dt.datetime.fromisoformat(x)
+
+    def fmt(sec: float) -> str:
+        sec = int(sec)
+        return f"{sec // 3600}h{sec % 3600 // 60:02d}m" if sec >= 3600 else f"{sec // 60}m{sec % 60:02d}s"
+
+    log = state.get("audit_log") or []
+    print(f"== Timing: {name} ==\n\nPhases (time until the phase was reached):")
+    prev = state.get("created_at")
+    for e in log:
+        if e.get("event") == "phase_advanced" and prev:
+            print(f"  {e.get('details'):<12} {fmt((ts(e['timestamp']) - ts(prev)).total_seconds()):>8}")
+            prev = e["timestamp"]
+    starts: dict = {}
+    print("\nWaves:")
+    for e in log:
+        if e.get("event") == "wave_started":
+            starts[e.get("wave")] = e["timestamp"]
+        elif e.get("event") in ("wave_completed", "wave_rolled_back") and e.get("wave") in starts:
+            print(f"  wave {e['wave']:<3} {fmt((ts(e['timestamp']) - ts(starts.pop(e['wave']))).total_seconds()):>8}  {e['event']}")
+    ds = get_path(state, "execution.dispatches") or []
+    print(f"\nAgent dispatches: {len(ds)}   total tokens: {get_path(state, 'execution.total_tokens') or 0}")
+    for key in ("phase", "agent"):
+        agg: dict = {}
+        for d in ds:
+            k = d.get(key) or "-"
+            n, tok, sec = agg.get(k, (0, 0, 0.0))
+            agg[k] = (n + 1, tok + d.get("tokens", 0), sec + (d.get("seconds") or 0))
+        if agg:
+            print(f"\n  by {key}:")
+            for k, (n, tok, sec) in sorted(agg.items(), key=lambda kv: -kv[1][2]):
+                print(f"    {k:<22} n={n:<4} tokens={tok:<10} time={fmt(sec)}")
+    slow = sorted(ds, key=lambda d: -(d.get("seconds") or 0))[:5]
+    if slow:
+        print("\n  slowest:")
+        for d in slow:
+            print(f"    {fmt(d.get('seconds') or 0):>8}  {d.get('agent')} ({d.get('phase')}"
+                  f"{', wave ' + str(d['wave']) if d.get('wave') is not None else ''}) tokens={d.get('tokens')}")
+
+
+# ---------------------------------------------------------------- decision log
+
+DECISION_PREFIX = {"owner": "OD", "planner_default": "PD", "open_question": "OQ"}
+DECISION_STATUSES = ["proposed", "approved", "rejected", "withdrawn", "superseded"]
+DECISION_INACTIVE = {"rejected", "withdrawn", "superseded"}
+DECISION_AREAS = ["money", "security", "data", "ux", "other"]
+DECISION_REF = re.compile(r"\b(?:OD|PD|OQ)-\d+\b")
+DECISION_FILES = ["requirements.md", "design.md", "tasks.md", "evidence/threat-model.md"]
+
+
+def load_decisions(name: str) -> list[dict]:
+    p = spec_dir(name) / "decisions.json"
+    if not p.exists():
+        return []
+    try:
+        return json.loads(p.read_text()).get("decisions", [])
+    except json.JSONDecodeError as e:
+        die(f"{p} is not valid JSON: {e}")
+    return []
+
+
+def render_decisions(name: str, ds: list[dict]) -> str:
+    out = [f"# Decisions: {name}", "", "_Generated from decisions.json by spec-state. Do not edit; "
+           "use `spec-state decide`._", ""]
+    groups = [("Approved", lambda d: d["status"] == "approved"), ("Proposed", lambda d: d["status"] == "proposed"),
+              ("Rejected, withdrawn or superseded", lambda d: d["status"] in DECISION_INACTIVE)]
+    for title, pred in groups:
+        sel = [d for d in ds if pred(d)]
+        if not sel:
+            continue
+        out += [f"## {title}", ""]
+        for d in sel:
+            ident = f"~~{d['id']}~~" if d["status"] in DECISION_INACTIVE else d["id"]
+            meta = [d["kind"].replace("_", " "), d["status"]]
+            if d.get("decided_by"):
+                meta.append(f"by {d['decided_by']} {d.get('decided_at', '')[:10]}")
+            if d.get("area"):
+                meta.append(d["area"])
+            out.append(f"- **{ident}** ({'; '.join(meta)}): {d['text']}")
+            for label, key in (("Answer", "resolution"), ("Recommended", "recommended"), ("If rejected", "consequence"),
+                               ("Rationale", "rationale"), ("Source", "source"), ("Supersedes", "supersedes"),
+                               ("Superseded by", "superseded_by")):
+                if d.get(key):
+                    out.append(f"  - {label}: {d[key]}")
+        out.append("")
+    return "\n".join(out)
+
+
+def save_decisions(name: str, ds: list[dict]) -> None:
+    d = spec_dir(name)
+    tmp = d / "decisions.json.tmp"
+    tmp.write_text(json.dumps({"version": 1, "decisions": ds}, indent=2) + "\n")
+    tmp.replace(d / "decisions.json")
+    (d / "decisions.md").write_text(render_decisions(name, ds))
+
+
+def new_decision(ds: list[dict], kind: str, fields: dict, by: str | None, source: str | None) -> dict:
+    if kind not in DECISION_PREFIX:
+        die(f"--kind must be one of {', '.join(DECISION_PREFIX)}")
+    prefix = DECISION_PREFIX[kind]
+    did = fields.get("id")
+    if did:
+        if not re.fullmatch(rf"{prefix}-\d+", did):
+            die(f"id {did} does not match kind {kind} ({prefix}-n)")
+        if any(x["id"] == did for x in ds):
+            die(f"decision {did} already exists")
+    else:
+        n = max([int(x["id"].split("-")[1]) for x in ds if x["id"].startswith(prefix + "-")] + [0]) + 1
+        did = f"{prefix}-{n}"
+    if not fields.get("text"):
+        die("decision text is required")
+    area = fields.get("area") or "other"
+    if area not in DECISION_AREAS:
+        die(f"--area must be one of {', '.join(DECISION_AREAS)}")
+    status = fields.get("status") or ("approved" if kind == "owner" else "proposed")
+    if status not in DECISION_STATUSES:
+        die(f"status must be one of {', '.join(DECISION_STATUSES)}")
+    by = by or ("owner" if kind == "owner" else "planner")
+    d = {"id": did, "kind": kind, "status": status, "text": fields["text"], "area": area}
+    for k in ("rationale", "recommended", "consequence", "supersedes"):
+        if fields.get(k):
+            d[k] = fields[k]
+    d["source"] = fields.get("source") or source or ""
+    d["decided_by"], d["decided_at"] = (by, now()) if status != "proposed" else ("", "")
+    d["history"] = [{"at": now(), "status": status, "by": by}]
+    ds.append(d)
+    return d
+
+
+def cmd_decide(a) -> None:
+    name = resolve_spec(a.spec)
+    ds = load_decisions(name)
+    byid = {d["id"]: d for d in ds}
+    state = load_state(name)
+    by = a.by or "owner"
+
+    def setstatus(d: dict, status: str, note: str | None = None) -> None:
+        d["status"], d["decided_by"], d["decided_at"] = status, by, now()
+        if a.source:
+            d["source"] = a.source
+        if a.answer:
+            d["resolution"] = a.answer
+        d.setdefault("history", []).append({k: v for k, v in
+                                            {"at": now(), "status": status, "by": by, "note": note or a.note}.items() if v})
+        append_log(state, f"decision_{status}", details=d["id"])
+
+    def get(did: str) -> dict:
+        if did not in byid:
+            die(f"unknown decision {did}")
+        return byid[did]
+
+    act = a.action
+    fields = {"text": a.text, "rationale": a.rationale, "recommended": a.recommended, "consequence": a.consequence,
+              "area": a.area, "status": a.status, "source": a.source}
+    if act == "add":
+        d = new_decision(ds, a.kind or "owner", fields, a.by, a.source)
+        append_log(state, "decision_added", details=d["id"])
+        print(d["id"])
+    elif act == "import":
+        if not a.file:
+            die("import needs --file <json list>")
+        items = json.loads(Path(a.file).read_text())
+        items = items.get("decisions", items) if isinstance(items, dict) else items
+        made = [new_decision(ds, it.get("kind", ""), it, it.get("decided_by"), it.get("source"))["id"] for it in items]
+        append_log(state, "decisions_imported", details=", ".join(made))
+        print("imported: " + ", ".join(made))
+    elif act in ("approve", "reject", "withdraw"):
+        if not a.ids:
+            die(f"{act} needs at least one decision id")
+        status = {"approve": "approved", "reject": "rejected", "withdraw": "withdrawn"}[act]
+        if act == "approve" and not a.answer:
+            unanswered = [did for did in a.ids if get(did)["kind"] == "open_question"]
+            if unanswered:
+                die(f"open question(s) {', '.join(unanswered)} need --answer")
+        for did in a.ids:
+            setstatus(get(did), status)
+        print(f"{status}: {', '.join(a.ids)}")
+    elif act == "approve-all":
+        skip = set(a.except_ or [])
+        unknown = skip - set(byid)
+        if unknown:
+            die("unknown decision(s) in --except: " + ", ".join(sorted(unknown)))
+        # open questions need an explicit answer, so approve-all never covers them
+        sel = [d for d in ds if d["status"] == "proposed" and d["id"] not in skip and d["kind"] != "open_question"
+               and (not a.kind or d["kind"] == a.kind)]
+        for d in sel:
+            setstatus(d, "approved", "approve-all")
+        print(f"approved {len(sel)}: {', '.join(d['id'] for d in sel) or '-'}" + (f"; left proposed: {', '.join(sorted(skip))}" if skip else ""))
+    elif act == "supersede":
+        if len(a.ids or []) != 1:
+            die("supersede needs exactly one decision id")
+        old = get(a.ids[0])
+        fields["supersedes"] = old["id"]
+        d = new_decision(ds, a.kind or old["kind"], fields, a.by, a.source)
+        old["superseded_by"] = d["id"]
+        setstatus(old, "superseded", f"superseded by {d['id']}")
+        print(d["id"])
+    save_decisions(name, ds)
+    save_state(name, state)
+    if act in ("withdraw", "reject", "supersede"):
+        for did in a.ids:
+            hits = decision_refs(name, did)
+            if hits:
+                print(f"\n{did} is still referenced; edit these places (spec-state decision-impact {name} {did}):")
+                print("\n".join("  " + h for h in hits))
+
+
+def decision_refs(name: str, did: str) -> list[str]:
+    """file:line [enclosing heading] for every live (not struck-through) reference to did."""
+    rx = re.compile(rf"\b{re.escape(did)}\b")
+    hits = []
+    for rel in DECISION_FILES:
+        p = spec_dir(name) / rel
+        if not p.exists():
+            continue
+        head = ""
+        for i, line in enumerate(p.read_text().splitlines(), 1):
+            if line.startswith("#"):
+                head = line.lstrip("#").strip()
+            if rx.search(line) and f"~~{did}~~" not in line:
+                hits.append(f"{rel}:{i} [{head[:70]}] {line.strip()[:100]}")
+    return hits
+
+
+def cmd_decision_impact(a) -> None:
+    name = resolve_spec(a.spec)
+    d = {x["id"]: x for x in load_decisions(name)}.get(a.id)
+    if d is None:
+        die(f"unknown decision {a.id}")
+    print(f"{d['id']} ({d['kind']}, {d['status']}): {d['text']}")
+    hits = decision_refs(name, a.id)
+    print("\nReferenced at:" if hits else "\nNot referenced in any spec file.")
+    print("\n".join("  " + h for h in hits))
+    stories = sorted({m for h in hits for m in re.findall(r"\bUS-\d+\b", h)}, key=tid_key)
+    if stories and (spec_dir(name) / "tasks.md").exists():
+        cov = [f"{tid} ({t['fields'].get('status', '?')})" for tid, t in parse_tasks_md(name).items()
+               if set(re.findall(r"\bUS-\d+\b", t["fields"].get("covers", ""))) & set(stories)]
+        print(f"\nStories {', '.join(stories)} are covered by tasks: {', '.join(cov) or '-'}")
+
+
+def decision_ref_errors(name: str) -> list[str]:
+    ds = {d["id"]: d for d in load_decisions(name)}
+    if not ds:
+        return []
+    errs = []
+    for rel in DECISION_FILES:
+        p = spec_dir(name) / rel
+        if not p.exists():
+            continue
+        for i, line in enumerate(p.read_text().splitlines(), 1):
+            for did in DECISION_REF.findall(line):
+                if f"~~{did}~~" in line:
+                    continue
+                if did not in ds:
+                    errs.append(f"{rel}:{i}: references unknown decision {did}")
+                elif ds[did]["status"] in DECISION_INACTIVE:
+                    errs.append(f"{rel}:{i}: references {ds[did]['status']} decision {did} "
+                                f"(edit it, or strike it through as ~~{did}~~)")
+    return errs
+
+
+def cmd_decisions(a) -> None:
+    name = resolve_spec(a.spec)
+    ds = load_decisions(name)
+    if a.check:
+        errs = decision_ref_errors(name)
+        open_q = [d["id"] for d in ds if d["kind"] == "open_question" and d["status"] == "proposed"]
+        print("\n".join("ERROR: " + e for e in errs) or "decision references ok")
+        if open_q:
+            print("open questions without an answer: " + ", ".join(open_q))
+        sys.exit(1 if errs else 0)
+    if a.render:
+        save_decisions(name, ds)
+    sel = [d for d in ds if not a.status or d["status"] == a.status]
+    if a.json:
+        print(json.dumps(sel, indent=2))
+        return
+    for d in sel:
+        print(f"{d['id']:<6} {d['status']:<10} {d['area']:<8} {d['text'][:100]}")
+    if not sel:
+        print("no decisions" + (f" with status {a.status}" if a.status else ""))
+
+
+def cmd_gate_sheet(a) -> None:
+    """One-page design-gate sheet: proposed defaults and open questions grouped by risk area."""
+    name = resolve_spec(a.spec)
+    ds = [d for d in load_decisions(name) if d["status"] == "proposed"]
+    if not ds:
+        print("Nothing to decide: no proposed decisions.")
+        return
+    pd = sum(1 for d in ds if d["kind"] != "open_question")
+    oq = len(ds) - pd
+    print(f"# Design gate: {name}\n\n{pd} defaults (pre-approved below) and {oq} open questions.\n")
+    for area in DECISION_AREAS:
+        sel = [d for d in ds if d.get("area", "other") == area]
+        if not sel:
+            continue
+        print(f"## {area}{'  (high risk: read these)' if area in ('money', 'security') else ''}\n")
+        for d in sel:
+            box = "[?]" if d["kind"] == "open_question" else "[x]"
+            print(f"- {box} **{d['id']}** {d['text']}")
+            if d.get("recommended"):
+                print(f"  - recommended: {d['recommended']}")
+            if d.get("consequence"):
+                print(f"  - if rejected: {d['consequence']}")
+        print()
+    print("Reply \"approve all\" or \"approve all except PD-n, ...\"; open questions [?] are asked next.")
 
 
 def spec_row(name: str) -> dict:
@@ -1062,7 +1693,7 @@ def main(argv: list[str] | None = None) -> None:
     p = add("batch", cmd_batch, help="pending tasks of current wave as parallel groups (JSON)"); p.add_argument("--no-parallel", action="store_true")
     p = add("set-task", cmd_set_task, help="update task status/wired/failures"); p.add_argument("task"); p.add_argument("--status"); p.add_argument("--wired", choices=["yes", "pending", "n/a"]); p.add_argument("--fail", action="store_true"); p.add_argument("--tokens", type=int)
     p = add("check-files", cmd_check_files, help="verify declared files exist; warn on oversized"); p.add_argument("task"); p.add_argument("--max-lines", type=int, default=500)
-    p = add("verify-wired", cmd_verify_wired, help="grep for usages of task exports; --apply updates wired"); p.add_argument("task", nargs="?"); p.add_argument("--apply", action="store_true"); p.add_argument("--all", action="store_true", help="all completed tasks, not just the current wave")
+    p = add("verify-wired", cmd_verify_wired, help="grep for usages of task exports; --apply updates wired"); p.add_argument("task", nargs="*"); p.add_argument("--apply", action="store_true", help="update wired and store results in tasks.<id>.wiring"); p.add_argument("--all", action="store_true", help="all completed tasks, not just the current wave")
     add("manifest", cmd_manifest, help="import manifest of exports from completed tasks")
     add("summary", cmd_summary, help="compact state summary for agent prompts")
     add("complete", cmd_complete, help="exit 0 if all tasks completed and wired")
@@ -1070,11 +1701,25 @@ def main(argv: list[str] | None = None) -> None:
     p = add("detect-gates", cmd_detect_gates, help="auto-detect gates and write to init.sh"); p.add_argument("--force", action="store_true")
     p = add("run-gates", cmd_run_gates, help="run gates in diff mode, persist evidence"); p.add_argument("--wave", type=int); p.add_argument("--baseline", action="store_true"); p.add_argument("--only", nargs="*"); p.add_argument("--integration", action="store_true"); p.add_argument("--changed", nargs="*"); p.add_argument("--timeout", type=int, default=900)
     p = add("hook", cmd_hook, help="run hook_on_<event> from init.sh (30s timeout)"); p.add_argument("event", choices=["wave_start", "task_complete", "spec_complete"]); p.add_argument("args", nargs="*")
-    p = add("tokens-add", cmd_tokens_add, help="add tokens to execution.total_tokens"); p.add_argument("n", type=int); p.add_argument("--iteration", action="store_true")
+    p = add("tokens-add", cmd_tokens_add, help="add tokens to execution.total_tokens"); p.add_argument("n", type=int); p.add_argument("--iteration", action="store_true"); p.add_argument("--phase", help="record a dispatch: plan|threat-model|tasks|validate|execute|review|docs|..."); p.add_argument("--agent"); p.add_argument("--model"); p.add_argument("--wave", type=int); p.add_argument("--seconds", type=float)
     add("budget-ok", cmd_budget_ok, help="exit 1 if total_tokens >= budget_cap")
     add("open-batch", cmd_open_batch, help="exit 1 if current_batch has unfinished tasks")
     add("exec-start", cmd_exec_start, help="mark spec as executing (enables hook gates)")
     add("exec-end", cmd_exec_end, help="clear executing marker")
+    p = add("wave-start", cmd_wave_start, help="open the next wave: dirty-tree guard, tasks in_progress, write run/wave-N-args.json"); p.add_argument("--no-parallel", action="store_true"); p.add_argument("--allow-dirty", action="store_true")
+    p = add("wave-finish", cmd_wave_finish, help="merge worktrees, post-merge cmds, gates, wiring (idempotent; re-run after fixes)"); p.add_argument("--results", help="Workflow result JSON (default run/wave-N-results.json)")
+    p = add("wave-commit", cmd_wave_commit, help="finalize the open wave and git commit it"); p.add_argument("--fail", nargs="*", help="task ids to mark failed (e.g. reviewer-rejected)")
+    add("wave-rollback", cmd_wave_rollback, help="reset to the pre-wave commit; batch tasks back to pending")
+    add("timing", cmd_timing, help="time and tokens per phase, wave and agent")
+    p = add("decide", cmd_decide, spec=False, help="change the decision log: add|import|approve|reject|withdraw|approve-all|supersede")
+    p.add_argument("spec"); p.add_argument("action", choices=["add", "import", "approve", "reject", "withdraw", "approve-all", "supersede"]); p.add_argument("ids", nargs="*")
+    p.add_argument("--kind", choices=list(DECISION_PREFIX)); p.add_argument("--text"); p.add_argument("--rationale"); p.add_argument("--source", help="brief, gate, or a quote from the user")
+    p.add_argument("--by", help="owner (default for status changes) or planner"); p.add_argument("--area", choices=DECISION_AREAS); p.add_argument("--status", choices=DECISION_STATUSES)
+    p.add_argument("--recommended"); p.add_argument("--consequence", help="what changes if rejected"); p.add_argument("--answer", help="resolution of an open question")
+    p.add_argument("--note"); p.add_argument("--except", dest="except_", nargs="*", default=[]); p.add_argument("--file", help="import: JSON list of decisions")
+    p = add("decisions", cmd_decisions, help="list the decision log; --check validates references in spec files"); p.add_argument("--status", choices=DECISION_STATUSES); p.add_argument("--json", action="store_true"); p.add_argument("--check", action="store_true"); p.add_argument("--render", action="store_true", help="regenerate decisions.md")
+    p = add("decision-impact", cmd_decision_impact, spec=False, help="where a decision is referenced, and the tasks covering those stories"); p.add_argument("spec"); p.add_argument("id")
+    add("gate-sheet", cmd_gate_sheet, help="one-page design-gate sheet of proposed decisions by risk area")
     add("status", cmd_status, help="human-readable status")
     add("dashboard", cmd_dashboard, spec=False, help="table of all specs")
     add("list", cmd_list, spec=False, help="list spec names")

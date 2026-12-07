@@ -78,15 +78,35 @@ python3 scripts/spec-state.py -h
 [`references/execution-core.md`](references/execution-core.md):
 
 1. Preflight: phase gate, cross-spec dependencies, drift, structure, integrity, gate detection.
-2. `batch`: pending tasks of the current wave split into parallel groups (disjoint `Files`,
-   `shared_files` always sequential, failed tasks sequential).
-3. Implementers (Sonnet) run in isolated worktrees with only their task, their file boundaries and the
-   import manifest of completed work. After each one: commit, shared-file revert, `check-files`.
-4. `run-gates` (lint, typecheck, test, secret scan) in diff mode; `verify-wired --apply`; integration
-   smoke test if configured. Failures go to the debugger (2 attempts) then task or wave rollback.
+2. `wave-start`: refuses to run with uncommitted non-spec files, splits the current wave's pending
+   tasks into parallel groups (disjoint `Files`; `shared_files` and failed tasks sequential), and
+   writes the complete Workflow input to `run/wave-N-args.json` (task blocks, one-line summaries of
+   finished tasks, import manifest of earlier waves by path and symbol).
+3. Implementers (Sonnet) run in isolated worktrees with only their task, their file boundaries and that
+   context.
+4. `wave-finish`: merges branches in task order (a conflict fails only that task), reverts foreign
+   shared-file edits, checks declared files, runs post-merge commands, the gates (lint, typecheck, test,
+   secret scan) in diff mode and `verify-wired`. Idempotent: the debugger fixes what it reports (2
+   attempts) and it runs again.
 5. One Opus review per wave covering quality, architecture, cross-task consistency and security.
    CRITICAL findings dispatch the debugger. In team mode a tester verifies each task first.
-6. Commit with state.json in the same commit; stuck tasks (3 failures) are decomposed once, then skipped.
+6. `wave-commit`: one commit per wave with state.json in it. Stuck tasks (3 failures) are decomposed
+   once, then skipped. Any interruption leaves the wave open; `wave-start` says how to finish it or
+   `wave-rollback` it.
+
+`spec-state timing <spec>` shows wall time per phase and wave and tokens and time per agent, from the
+audit log and the dispatches every skill records with `tokens-add --phase --agent --seconds`.
+
+### Decision log
+
+Owner decisions (`OD-n`), planner defaults (`PD-n`) and open questions (`OQ-n`) live in
+`decisions.json`, with `decisions.md` regenerated on every change. Spec files refer to decisions by id
+and never restate them. At the design gate `gate-sheet` lists every proposed default with its
+recommended answer and what changes if it is rejected, grouped by risk area. One owner reply
+("approve all except PD-4") is recorded by `decide approve-all --except`, and open questions are asked
+4 at a time. Withdrawing a decision is `decide withdraw OD-3`, which prints every line that still
+refers to it. `decision-impact` adds the tasks that cover those stories, and `validate` fails on any
+live reference to an unknown, withdrawn, rejected or superseded decision.
 
 ### Agent fan-out through the Workflow tool
 
@@ -159,9 +179,11 @@ suggestion on completion. Permission prompts are skipped by default (`--no-skip-
   requirements.md   EARS user stories, risk register, optional "## Depends On"
   design.md         Architecture with Covers: US-X traceability
   tasks.md          Task DAG: Status, Wave, Wired, Wire into, Dependencies, Covers, Files
-  state.json        Derived runtime state: tasks, waves, phase, gates, security, audit_log
+  state.json        Derived runtime state: tasks, waves, phase, gates, wiring, dispatches, audit_log
+  decisions.json    Decision log (OD/PD/OQ); decisions.md is rendered from it
+  run/              wave-N-args.json / wave-N-results.json for the Workflow runs
   init.sh           gates=(...), budget_cap, lifecycle hooks
-  evidence/         tests/, reviews/wave-N.md, wiring-wave-N.md, threat-model.md, security-audit.json
+  evidence/         tests/, reviews/wave-N.md, threat-model.md, security-audit.json
   handoffs/         Agent-to-agent notes (team mode, CRITICAL findings)
   acceptance.md, release.md, verification.md, retro.md, docs/
 .claude/specs/lessons.json   Shared across specs

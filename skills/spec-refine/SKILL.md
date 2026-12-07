@@ -58,9 +58,23 @@ Before applying any changes:
 
 3. Ask user to approve the impact before proceeding.
 
+### Step 2.5: Decisions
+
+When the change is a decision (withdrawn, reversed, answered differently, or new input such as a
+sample file that settles an open question), record it first, then scope the edit from the log:
+
+```
+$SS decide <spec> withdraw OD-n --note "<why>" --source "<quote>"     # or reject / supersede PD-n --text "<new>"
+$SS decision-impact <spec> OD-n                                       # the exact lines, stories and tasks to touch
+```
+
+Pass only those sections to the planner with "edit only these sections with Edit; report the ids you
+changed". New input that is not a decision is recorded as one: `$SS decide <spec> add --kind owner
+--text "<what the input establishes>" --source "<file or quote>"`. Finish with `$SS decisions <spec> --check`.
+
 ### Step 3: Apply Changes
 
-- Delegate to spec-planner agent for requirement/design changes
+- Delegate to spec-planner agent for requirement/design changes (Edit in place; never a full rewrite)
 - Delegate to spec-tasker agent for task regeneration
 - Tell the tasker which completed task IDs must keep their IDs and Files unless their requirement changed
 
@@ -110,3 +124,9 @@ Append to a `## Change Log` section at the bottom of requirements.md:
 - Added: US-7 (password reset via SMS)
 - Impact: T-5 needs rework, 3 new tasks added
 ```
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase plan --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

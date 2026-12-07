@@ -32,9 +32,11 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
      additionally grep those files for `dangerouslySetInnerHTML`, `innerHTML\s*=`, `query\s*\+`,
      `md5\(`, `sha1\(` and write path:line:pattern (never the matched content) to
      `evidence/pre-acceptance-security-scan.txt`.
-   - Wiring audit: `$SS verify-wired <spec> --all` (writes `evidence/wiring-wave-*.md`; any FAIL is a
-     wiring gap the acceptor must weigh). Also check that every completed wave N has
-     `evidence/wiring-wave-N.md` and `evidence/reviews/wave-N.md`; list missing ones as evidence gaps.
+   - Wiring audit: `$SS verify-wired <spec> --all` (any FAIL is a wiring gap the acceptor must weigh;
+     per-task results are in `tasks.<id>.wiring`). Also check that every completed wave N has
+     `evidence/reviews/wave-N.md`; list missing ones as evidence gaps.
+   - Decisions: `$SS decisions <spec> --check` (references to withdrawn decisions, unanswered open
+     questions) and pass `decisions.md` to the acceptor.
    - Documentation audit: dispatch `spec-documenter` in audit mode ("do NOT generate docs; write only
      `evidence/doc-audit.md`").
 3. **Acceptor** (Opus): dispatch `spec-acceptor` with requirements.md, design.md, tasks.md, state.json
@@ -46,3 +48,9 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
    - Accept: `$SS set <spec> acceptance.status accepted` and `$SS phase <spec> accepted`.
    - Changes: `$SS set <spec> acceptance.status not_accepted`; suggest `/spec-refine` or `/spec-loop`
      after fixing the listed gaps.
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase accept --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

@@ -43,3 +43,9 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 6. Read `${CLAUDE_PLUGIN_ROOT}/references/execution-core.md` and run Step 0 through Step 5 until
    `done: true` (quick specs are usually one wave).
 7. Report `$SS status <name>` and the changed files. Do not suggest `/spec-accept` or `/spec-docs`.
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase execute --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

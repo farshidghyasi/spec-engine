@@ -79,10 +79,17 @@ spec-tester, spec-debugger, spec-documenter, spec-validator.
   output persisted to `evidence/tests/`.
 - **Phases**: spec -> validated -> executed -> accepted/audited -> documented -> released -> verified -> retro,
   checked with `spec-state phase-gate`. Cross-spec `## Depends On` requires the dependency at `executed`.
+- **Decisions**: `decisions.json` (OD/PD/OQ, status, source, supersedes) is the only place decision text
+  lives; spec files cite ids. `decide`, `decisions --check`, `decision-impact`, `gate-sheet`; `validate`
+  fails on references to unknown or inactive decisions. The planner emits `DECISIONS_JSON`; the skill imports it.
+- **Wave runner**: `wave-start` -> Workflow -> `wave-finish` (re-run after debugger fixes) -> review ->
+  `wave-commit`; `wave-rollback` undoes an open wave. Wiring results live in `tasks.<id>.wiring`.
+- **Telemetry**: `tokens-add --phase --agent --model --seconds` appends to `execution.dispatches`;
+  `timing` reports phases, waves and agents.
 - **Drift**: `spec-state drift` diffs referenced codebase files since `git_sha_start`; the codebase is the
   source of truth and spec files are fixed to match.
-- **Hooks**: the Stop hook blocks ending a session while a batch has unfinished tasks; the PreToolUse
-  hook denies `git commit` with unstaged state.json and auto-allows spec-state calls; SessionStart
+- **Hooks**: the Stop hook blocks ending a session while a batch has unfinished tasks (`exec-end` lifts it
+  and keeps the wave open for resume); the PreToolUse hook denies `git commit` with unstaged state.json and auto-allows spec-state calls; SessionStart
   injects the dashboard when specs exist.
 - **Budget**: `budget_cap` (tasks x 50000 by default) is enforced by `scripts/spec-loop.sh` using real
   usage from `claude -p --output-format json`. In-session loops only log it.
@@ -92,7 +99,7 @@ spec-tester, spec-debugger, spec-documenter, spec-validator.
 ## Security model
 
 - Reviewer, consultant, validator: Read/Glob/Grep only. Security auditor: plus Bash restricted to audit
-  commands. Threat modeler: Write restricted to `evidence/threat-model.md` and `requirements.md`.
+  commands. Threat modeler: Write/Edit restricted to `evidence/threat-model.md` and `requirements.md`.
 - Findings never store credential values; secret scan output is path:line:pattern.
 - CRITICAL findings block `/spec-release` unless `--force` (logged as `security_override`).
 - Headless scripts run with `--dangerously-skip-permissions` by default (`--no-skip-permissions` to opt out)

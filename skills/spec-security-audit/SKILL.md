@@ -35,3 +35,9 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 5. Show: mode, git range, posture score, counts by severity, filtered count, and each CRITICAL finding
    with file:line, description and fix. Footer: "Report written to: evidence/security-audit.json".
 6. `$SS phase <spec> audited`.
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase audit --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

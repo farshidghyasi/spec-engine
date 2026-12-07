@@ -83,10 +83,10 @@
 
 ---
 
-## Open Questions
+## Decisions
 
-- [ ] {{QUESTION_1}}
-- [ ] {{QUESTION_2}}
+Owner decisions (OD-n), planner defaults (PD-n) and open questions (OQ-n) live in `decisions.json`
+(rendered to `decisions.md`). Refer to them by id in this file; do not restate them here.
 
 ---
 

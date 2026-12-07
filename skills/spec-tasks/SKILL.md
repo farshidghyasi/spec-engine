@@ -26,3 +26,9 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
    `$SS validate <spec>`; on errors re-dispatch the tasker with the output.
 5. `$SS integrity <spec> --update`. If the phase was `validated` or later, `$SS phase <spec> spec`
    and suggest `/spec-validate`.
+
+## Telemetry
+
+After each agent dispatch, record what the Agent/Workflow tool reported:
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py tokens-add <spec> <tokens> --phase tasks --agent <agent> --model <opus|sonnet> --seconds <duration>`.
+`spec-state timing <spec>` reads these back.

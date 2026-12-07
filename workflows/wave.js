@@ -21,7 +21,7 @@ const RESULT = {
     tests_run: { type: 'string', description: 'test command and its summary line' },
     wiring_evidence: { type: 'string', description: 'grep command and output that shows the import chain, or why n/a' },
     out_of_scope: { type: 'array', items: { type: 'string' }, description: 'OUT-OF-SCOPE / SIGNATURE BREAK notes for the orchestrator' },
-    notes: { type: 'string' },
+    notes: { type: 'string', description: 'first line: one-line summary of what was delivered (path and symbol); later waves see it' },
   },
   required: ['task', 'failed', 'committed', 'files_changed'],
 }
