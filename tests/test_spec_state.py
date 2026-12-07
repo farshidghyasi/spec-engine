@@ -321,6 +321,7 @@ class SpecStateTest(unittest.TestCase):
             {"task": "T-3", "failed": True, "committed": False, "files_changed": [], "notes": "could not do it"}]))
         out = self.ss("wave-finish", "demo").stdout
         self.assertIn("merged: T-2", out)
+        self.assertIn("## T-2: PASS", out)  # wiring evidence for the reviewer
         self.assertIn("T-3 (could not do it)", out)
         self.ss("wave-finish", "demo")  # idempotent re-run
         self.assertFalse(wt.exists())
@@ -429,6 +430,186 @@ class SpecStateTest(unittest.TestCase):
         self.assertEqual((ds["PD-1"]["status"], ds["PD-1"]["superseded_by"], ds["PD-3"]["supersedes"]), ("superseded", "PD-3", "PD-1"))
         req.write_text(req.read_text().replace("(PD-1)", "(PD-3)") + "\nsee PD-9\n")
         self.assertIn("unknown decision PD-9", self.ss("validate", "demo", ok=False).stdout)
+
+    # ------------------------------------------------------------ risk, schema order, sections
+
+    REQS = ("# Requirements\n\n## User Stories\n\n### US-1: Refunds\n\n**Risk**: high\n\n1. WHEN refund THE SYSTEM SHALL reverse\n\n"
+            "### US-2: Saved views\n\n**Risk**: low\n\n1. WHEN saving THE SYSTEM SHALL store\n\n## Out of Scope\n")
+
+    def test_risk_tiers_flow_to_tasks_and_decision_log(self):
+        self.ss("init", "demo")
+        Path(".claude/specs/demo/requirements.md").write_text(self.REQS)
+        Path(".claude/specs/demo/tasks.md").write_text(TASKS_MD)
+        self.ss("sync-tasks", "demo")
+        st = self.state()
+        self.assertEqual([st["tasks"][t]["risk"] for t in ("T-1", "T-2", "T-3")], ["high", "high", "low"])
+        out = self.ss("risk", "demo", "--record").stdout
+        self.assertIn("US-1   high", out)
+        self.assertIn("recorded as PD-1", out)
+        self.assertIn("already recorded", self.ss("risk", "demo", "--record").stdout)
+        req = Path(".claude/specs/demo/requirements.md")
+        req.write_text(req.read_text().replace("**Risk**: low", "**Risk**: normal"))  # owner override at the gate
+        self.assertIn("supersedes PD-1", self.ss("risk", "demo", "--record").stdout)
+        ds = {d["id"]: d for d in json.loads(self.ss("decisions", "demo", "--json").stdout)}
+        self.assertEqual(ds["PD-1"]["status"], "superseded")
+        self.assertIn("US-2 normal", ds["PD-2"]["text"])
+        self.ss("set", "demo", "quick_mode", "true")
+        self.ss("sync-tasks", "demo")
+        self.assertEqual(self.state()["tasks"]["T-1"]["risk"], "low")
+
+    def test_schema_tasks_must_come_first(self):
+        self.ss("init", "demo")
+        late = TASKS_MD.replace("- **Files**: src/util.ts", "- **Files**: db/migrations/0002_orders.sql")
+        Path(".claude/specs/demo/tasks.md").write_text(late.replace("- **Covers**: US-2", "- **Covers**: US-1"))
+        self.ss("sync-tasks", "demo")
+        r = self.ss("validate", "demo", ok=False)
+        self.assertIn("T-3 changes schema/contract file(s) db/migrations/0002_orders.sql in wave 1", r.stdout)
+        self.assertIn("depends on non-schema task(s) T-1", r.stdout)
+        self.assertIn("after T-1", r.stdout)
+        ok = late.replace("### T-3: Orphan util\n\n- **Status**: pending\n- **Wave**: 0\n- **Wired**: pending\n- **Dependencies**: T-1",
+                          "### T-3: Orphan util\n\n- **Status**: pending\n- **Wave**: 0\n- **Wired**: pending\n- **Dependencies**: none")
+        Path(".claude/specs/demo/tasks.md").write_text(ok)
+        self.ss("sync-tasks", "demo")
+        self.ss("validate", "demo")
+
+    def test_integrity_reports_changed_sections_and_their_referrers(self):
+        self.ss("init", "demo")
+        d = Path(".claude/specs/demo")
+        (d / "requirements.md").write_text(self.REQS)
+        (d / "design.md").write_text("# Design\n\n## Refund service\n\nCovers: US-1\n\n## Views\n\nCovers: US-2\n")
+        (d / "tasks.md").write_text(TASKS_MD)
+        self.ss("sync-tasks", "demo")
+        self.ss("integrity", "demo", "--update")
+        self.assertEqual(json.loads(self.ss("integrity", "demo", "--sections").stdout)["changed"], [])
+        (d / "requirements.md").write_text(self.REQS.replace("SHALL store", "SHALL store per user"))
+        sec = json.loads(self.ss("integrity", "demo", "--sections").stdout)
+        self.assertEqual(sec["changed"], ["US-2"])
+        self.assertEqual(sec["affected"], ["T-3", "design:Views"])
+        r = self.ss("integrity", "demo", ok=False)
+        self.assertIn("changed sections: US-2", r.stdout)
+
+    # ------------------------------------------------------------ CI parity
+
+    def test_test_lint_catches_each_ci_failure_class(self):
+        self.make_spec()
+        Path("tests").mkdir()
+        Path("src/db").mkdir(parents=True)
+        Path("src/ui").mkdir(parents=True)
+        fx = {
+            "tests/port.test.ts": "const db = connect('postgres://app:app@localhost:5434/app')\n",
+            "tests/hostport.test.ts": "const url = `http://127.0.0.1:5434`\n",
+            "tests/ids.test.ts": "const userId = '3f1c2a9e-1b2c-4d5e-8f90-123456789abc'\n",
+            "tests/rows.test.ts": "const order = await db.query.orders.findFirst()\nexpect(order).toBeDefined()\n",
+            "tests/clock.test.ts": "vi.useFakeTimers({ toFake: ['Date'] })\n",
+            "tests/wait.test.ts": "jest.useFakeTimers()\nawait new Promise(r => setTimeout(r, 10))\n",
+            "src/db/client.ts": "import { Pool } from 'pg'\nexport const pool = new Pool()\n",
+            "src/shared.ts": "export { pool } from './db/client'\nexport const fmt = 1\n",
+            "src/ui/Cart.tsx": "'use client'\nimport { fmt } from '@/shared'\n",
+            "tests/good.test.ts": "const db = connect(process.env.DATABASE_URL)\nconst o = await db.insert(orders)\nawait db.query.orders.findFirst()\n",
+            "src/ui/Safe.tsx": "'use client'\nimport React from 'react'\n",
+        }
+        for f, body in fx.items():
+            Path(f).write_text(body)
+        r = self.ss("test-lint", "demo", "--files", *fx, ok=False)
+        for f, rule in [("port", "hardcoded-db-url"), ("hostport", "hardcoded-db-port"), ("ids", "hardcoded-seeded-id"),
+                        ("rows", "depends-on-existing-rows"), ("clock", "partial-fake-clock"),
+                        ("wait", "real-wait-under-fake-timers")]:
+            self.assertIn(f"tests/{f}.test.ts", r.stdout)
+            self.assertIn(rule, r.stdout)
+        self.assertIn("src/ui/Cart.tsx: server-import-in-client: src/ui/Cart.tsx -> src/shared.ts -> src/db/client.ts -> pg", r.stdout)
+        self.assertNotIn("good.test.ts", r.stdout)
+        self.assertNotIn("Safe.tsx", r.stdout)
+        self.ss("test-lint", "demo", "--files", "tests/good.test.ts", "src/ui/Safe.tsx")
+
+    WORKFLOW = """name: ci
+on: [push]
+env:
+  NODE_ENV: test
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgres://ci:ci@localhost:5432/ci
+      TOKEN: ${{ secrets.TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check env
+        run: |
+          test "$NODE_ENV" = test
+          echo "$DATABASE_URL" > ci-url.txt
+      - name: Uses step env
+        env:
+          EXTRA: "yes"  # quoted
+        run: test "$EXTRA" = yes && test "$CI" = true
+      - run: exit 3
+      - run: echo never > never.txt
+"""
+
+    def test_ci_local_runs_workflow_steps_with_ci_env(self):
+        self.make_spec()
+        Path(".github/workflows").mkdir(parents=True)
+        Path(".github/workflows/ci.yml").write_text(self.WORKFLOW)
+        out = self.ss("ci-local", "demo", "--dry-run").stdout
+        self.assertIn("skip 1: uses actions/checkout@v4", out)
+        self.assertIn("would run 2: Check env", out)
+        self.assertIn("secrets.TOKEN", out)
+        self.assertIn("skip 2: Check env (--skip)", self.ss("ci-local", "demo", "--dry-run", "--skip", "^Check").stdout)
+        r = self.ss("ci-local", "demo", "--port-map", "5432:5434", ok=False)
+        self.assertEqual(Path("ci-url.txt").read_text().strip(), "postgres://ci:ci@localhost:5434/ci")
+        self.assertIn("step 4", r.stdout)
+        self.assertIn("exit 3", r.stdout)
+        self.assertFalse(Path("never.txt").exists())
+        self.assertTrue(Path(".claude/specs/demo/evidence/tests/ci-local-ci-test.txt").exists())
+        Path(".github/workflows/ci.yml").write_text(self.WORKFLOW.replace("      - run: exit 3\n", ""))
+        self.ss("ci-local", "demo")
+        os.remove(".github/workflows/ci.yml")
+        Path(".gitlab-ci.yml").write_text("test:\n  script: [true]\n")
+        r = self.ss("ci-local", "demo", ok=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unsupported CI: .gitlab-ci.yml", r.stdout)
+
+    def test_ci_local_reports_unreachable_service(self):
+        self.make_spec()
+        Path(".github/workflows").mkdir(parents=True)
+        Path(".github/workflows/ci.yml").write_text(
+            "jobs:\n  t:\n    services:\n      postgres:\n        image: postgres:16\n        ports:\n          - 1:5432\n"
+            "    steps:\n      - run: true\n")
+        r = self.ss("ci-local", "demo", ok=False)
+        self.assertIn("service postgres not reachable on localhost:1", r.stdout)
+
+    # ------------------------------------------------------------ traceability, sub-specs
+
+    def test_trace_matrix_and_gaps(self):
+        self.ss("init", "demo")
+        Path(".claude/specs/demo/requirements.md").write_text(self.REQS + "\n### US-3: Orphan\n\n1. x\n")
+        Path(".claude/specs/demo/tasks.md").write_text(TASKS_MD)
+        self.ss("sync-tasks", "demo")
+        Path("src").mkdir()
+        Path("tests").mkdir()
+        Path("src/service.ts").write_text("export function greetUser() {}\n")
+        Path("docs").mkdir()
+        Path("docs/guide.md").write_text("Call greetUser to greet.\n")
+        self.ss("set-task", "demo", "T-2", "--status", "completed", "--wired", "yes")
+        self.ss("set-task", "demo", "T-1", "--status", "completed")
+        out = self.ss("trace", "demo", "--write").stdout
+        self.assertIn("| US-1 | high | T-1✓, T-2✓ | tests/service.test.ts | docs/guide.md |", out)
+        self.assertIn("US-3: no task covers it", out)
+        self.assertIn("US-2: tasks not done and wired: T-3", out)
+        self.assertTrue(Path(".claude/specs/demo/traceability.md").exists())
+        self.assertEqual(self.ss("trace", "demo", "--strict", ok=False).returncode, 1)
+
+    def test_sub_spec_inherits_parent_decisions(self):
+        self.ss("init", "pos")
+        self.ss("decide", "pos", "add", "--text", "VAT included")  # OD-1 in the parent
+        self.ss("init", "pos-refunds", "--parent", "pos")
+        self.assertEqual(self.ss("decide", "pos-refunds", "add", "--text", "Refund within 30 days").stdout.strip(), "OD-2")
+        self.ss("decide", "pos-refunds", "add", "--kind", "planner_default", "--text", "x")
+        Path(".claude/specs/pos-refunds/requirements.md").write_text("Per OD-1 and OD-2\n")
+        self.ss("decisions", "pos-refunds", "--check")
+        self.assertIn("Inherited from pos: 1 approved decisions (OD-1)", self.ss("gate-sheet", "pos-refunds").stdout)
+        self.ss("decide", "pos", "withdraw", "OD-1")
+        r = self.ss("decisions", "pos-refunds", "--check", ok=False)
+        self.assertIn("withdrawn decision OD-1", r.stdout)
 
 if __name__ == "__main__":
     unittest.main()

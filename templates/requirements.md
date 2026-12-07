@@ -15,6 +15,8 @@
 
 ### US-1: {{STORY_TITLE}}
 
+**Risk**: normal <!-- high: money, auth, personal data, integrations, destructive migrations; normal: UI/endpoints that write; low: read-only UI, settings, text -->
+
 **As a** {{USER_ROLE}}
 **I want** {{GOAL}}
 **So that** {{BENEFIT}}

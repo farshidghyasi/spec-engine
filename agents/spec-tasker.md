@@ -127,6 +127,14 @@ IF one or more tasks contain `Deprecates` fields (value is not `none`):
 
 IF no tasks contain `Deprecates` fields with values other than `none`: do NOT generate a sweep task.
 
+## Schema and Contracts First
+
+Every migration, ORM schema change and shared type or contract (API schemas, DTOs, shared/types) goes in
+wave 0, or the earliest wave its dependencies allow. Such a task depends only on other schema/contract
+tasks, never on feature tasks, and no feature task for the same story may run before it. Later schema
+changes are found by `spec-state validate` and fail it with the task to move. If a later story truly
+needs a new column, add it to the wave-0 schema task instead of a new late one.
+
 ## Wave Assignment
 
 Compute waves using Kahn's algorithm (BFS topological sort):

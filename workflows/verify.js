@@ -4,7 +4,9 @@ export const meta = {
   phases: [{ title: 'Test', detail: 'one tester per task, in parallel' }, { title: 'Review', detail: 'one Opus reviewer for the wave' }],
 }
 
-// args: { spec, wave, tasks: { [id]: { block, handoff } }, ids: [taskId], diff, wiringEvidence, design, team: boolean }
+// args: { spec, wave, tasks: { [id]: { block, handoff, risk } }, ids: [taskId], diff, wiringEvidence, design, team: boolean }
+// risk (from the story tiers): high -> deep review; normal -> normal review; low -> no tester, no reviewer
+// (gates, test-lint and wiring in wave-finish already cover it).
 
 const TEST = {
   type: 'object',
@@ -31,21 +33,34 @@ const REVIEW = {
   required: ['verdict', 'report', 'critical', 'counts', 'rejected_tasks'],
 }
 
+const riskOf = id => args.tasks[id].risk || 'normal'
+const reviewed = args.ids.filter(id => riskOf(id) !== 'low')
+const deep = args.ids.filter(id => riskOf(id) === 'high')
+
 let tests = []
-if (args.team) {
-  tests = (await parallel(args.ids.map(id => () => agent([
+if (args.team && reviewed.length) {
+  tests = (await parallel(reviewed.map(id => () => agent([
     `# Spec ${args.spec}, wave ${args.wave}: verify ${id}`,
     '## Task', args.tasks[id].block,
     '## Implementer handoff', args.tasks[id].handoff || '(none)',
     '## Wiring evidence from spec-state', args.wiringEvidence,
     'Follow your Step 0 (independent wiring check) then functional and error-path testing. Return the structured result.',
   ].join('\n\n'), { label: `test:${id}`, phase: 'Test', agentType: 'spec-engine:spec-tester', schema: TEST })))).filter(Boolean)
-  log(`tests: ${tests.filter(t => t.verdict === 'VERIFIED').length}/${args.ids.length} verified`)
+  log(`tests: ${tests.filter(t => t.verdict === 'VERIFIED').length}/${reviewed.length} verified`)
+}
+
+if (!reviewed.length) {
+  log('all tasks are low risk: review skipped')
+  return { tests, review: { verdict: 'APPROVED', report: `# Wave ${args.wave} review\n\nSkipped: every task in the wave is low risk; gates, test-lint and wiring passed in wave-finish.\n`, critical: [], counts: { critical: 0, high: 0, medium: 0 }, rejected_tasks: [] } }
 }
 
 const review = await agent([
   `# Spec ${args.spec}, wave ${args.wave}: review`,
-  '## Tasks in this wave', args.ids.map(id => args.tasks[id].block).join('\n\n'),
+  '## Review depth',
+  deep.length ? `Deep (high-risk stories: money, auth, personal data, integrations): ${deep.join(', ')}. Full checklist, read every changed line, trace data flow and authorization.` : 'No high-risk tasks.',
+  `Normal: ${reviewed.filter(id => !deep.includes(id)).join(', ') || '-'}. Full checklist at normal depth.`,
+  `Light (low risk, already gated): ${args.ids.filter(id => riskOf(id) === 'low').join(', ') || '-'}. Only flag CRITICAL issues you happen to see; do not review them in depth.`,
+  '## Tasks in this wave', args.ids.map(id => `${args.tasks[id].block}\n- **Risk**: ${riskOf(id)}`).join('\n\n'),
   '## Wiring evidence', args.wiringEvidence,
   tests.length ? `## Tester results\n${JSON.stringify(tests, null, 2)}` : '',
   '## design.md', args.design,

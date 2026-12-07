@@ -35,7 +35,9 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
    (`git log --oneline <git_sha_start>..HEAD -- <files>`); drift always forces a fix pass even with `--no-fix`.
 4. **Fingerprint shortcut**: if `$SS integrity <spec>` passes, no drift, and
    `$SS get <spec> validation.status` is `pass`: print "Spec unchanged since last validation — PASS"
-   and go to step 8.
+   and go to step 8. If it was `pass` and only some sections changed, `$SS integrity <spec> --sections`
+   gives the `changed` sections and the `affected` ones that refer to them: in step 6 send the validator
+   only those stories, design sections and tasks (plus `decisions.md`), not the whole spec.
 5. **Structure**: `$SS validate <spec>` (tasks.md vs state.json, and every OD/PD/OQ reference in the spec
    files must name a live decision in `decisions.json`). On errors, go straight to step 7 with those errors.
    Decision errors are fixed with Edit at the lines named (or `~~PD-n~~` where the text records history),

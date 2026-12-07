@@ -72,7 +72,9 @@ and run `$SS decide <spec> import --file <that file>` (on an id clash, renumber 
 
 ### 5. Threat model (always on)
 
-Run it after the planner has returned, never at the same time: both edit requirements.md.
+Run it after the planner has returned, never at the same time: both edit requirements.md. First
+`$SS risk <spec> --record`: it prints each story's `**Risk**` tier and records the tiers as one planner
+default for the gate. The threat modeler analyses only `high` and `normal` stories.
 Dispatch `spec-threat-modeler` with the spec dir and the contents of requirements.md and design.md. It
 writes `evidence/threat-model.md` and appends `[threat-model]` criteria to requirements.md. Afterwards:
 `$SS set <spec> security.threat_model_status completed` and `$SS log <spec> threat_model_complete`.
@@ -104,7 +106,14 @@ recommended answer and what changes if rejected, grouped by risk area). Then:
 4. Rejected defaults or answers that change the design: for each id, `$SS decision-impact <spec> <id>`,
    then re-dispatch `spec-planner` with only those sections and the decision ("edit only these
    sections"). Re-run `$SS gate-sheet` only if the planner proposed new defaults.
-5. `$SS decisions <spec> --check` must pass. "Request changes" goes back to step 4 with the feedback;
+5. Risk tiers are part of the sheet (the "Review depth by story risk" default). If the owner changes a
+   tier, edit that story's `**Risk**:` line and run `$SS risk <spec> --record` again (it supersedes the
+   old entry). A story raised to `high` gets a threat-model pass for that story only.
+6. Split: if the owner approved a "Split into …" default (proposed for specs with more than 8 stories),
+   create each sub-spec with `$SS init <child> --parent <spec>`, move its stories, design sections and
+   decisions-by-reference into it (Edit; the decision log stays in the parent and is inherited), and run
+   sections 7 and 8 below (registry, tasks) per sub-spec. Children that build on each other list the earlier one under `## Depends On`.
+7. `$SS decisions <spec> --check` must pass. "Request changes" goes back to step 4 with the feedback;
    "Cancel" stops.
 
 ### 7. Verified interface registry

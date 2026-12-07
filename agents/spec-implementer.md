@@ -89,6 +89,17 @@ For each task, write a test file in the project's test directory:
 
 Do NOT rely on ad-hoc verification (manual curl, console.log). Write real tests.
 
+**Tests must pass in CI, not just on this machine** (`spec-state test-lint` fails the wave otherwise):
+- Read the database location from `DATABASE_URL` (or the project's env helper). Never write a host, port
+  or connection URL into a test: CI maps services to different ports.
+- Never use seeded ids or literal UUIDs: CI generates them at random. Create the rows the test needs
+  inside the test (or its `beforeEach`) and use the ids that come back.
+- Never assume rows already exist; a test that only reads the database fails on a fresh CI database.
+- Fake all timers or none: no `toFake` partial clocks, no real `setTimeout` waits under fake timers.
+- Client code (`'use client'`, browser bundles) must not import, even indirectly through a shared
+  module, database drivers, `fs` or other server-only modules. Split shared modules into client-safe
+  and server-only files.
+
 ## Quality Gate Awareness
 
 After you finish, these automated gates will run:

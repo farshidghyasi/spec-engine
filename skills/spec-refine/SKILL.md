@@ -20,8 +20,14 @@ Update requirements or design for an existing spec with change impact analysis.
 ## Usage
 
 ```
-/spec-refine [spec-name]
+/spec-refine [spec-name] [--section US-n|"design:<heading>"|T-n ...] [--input <file>]
 ```
+
+- `--section`: re-plan only these sections. The planner gets exactly those sections and edits them in
+  place; afterwards `$SS integrity <spec> --sections` lists what changed and what refers to it, and only
+  those go to the tasker and validator.
+- `--input <file>`: new material (sample file, changed answer). Record what it establishes as a
+  decision first (Step 2.5), then re-plan only the sections `decision-impact` names.
 
 ## Workflow
 

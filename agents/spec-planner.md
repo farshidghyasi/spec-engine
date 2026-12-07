@@ -161,6 +161,24 @@ Write both files to `.claude/specs/<feature-name>/`:
 - `requirements.md` using template from `${CLAUDE_PLUGIN_ROOT}/templates/requirements.md`
 - `design.md` using template from `${CLAUDE_PLUGIN_ROOT}/templates/design.md`
 
+## Story risk tiers
+
+Under each user story heading write one line `**Risk**: high|normal|low`:
+- **high**: money or ledger, auth or permissions, personal data, external integrations, migrations that
+  drop or rewrite data;
+- **normal**: new UI or endpoints that write data;
+- **low**: read-only UI, settings lists, text and copy.
+
+The tier sets the depth of the threat model and per-wave review for that story's tasks. The orchestrator
+records the tiers in the decision log (`spec-state risk --record`) and the owner can change them at the gate.
+
+## Large specs
+
+If the brief yields more than 8 user stories, propose a split into sub-specs of related stories: add a
+`## Proposed Split` section to design.md (sub-spec name, stories, dependencies between them) and a
+planner default `PD-n` "Split into <names>" with area `other`. Still write the full spec; the owner
+decides at the gate.
+
 ## Decisions (decisions.json is the only place decision text lives)
 
 Owner decisions already exist as `OD-n` in `decisions.json` (read it). In requirements.md, design.md

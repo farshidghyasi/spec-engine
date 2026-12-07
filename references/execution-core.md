@@ -93,10 +93,12 @@ committed by `wave-commit`.
 ## Step 4: Review and commit
 
 1. Read `${CLAUDE_PLUGIN_ROOT}/workflows/verify.js` and call **Workflow** with `args` =
-   `{ spec, wave, ids, tasks: { id: { block, handoff } }, diff: <git diff <pre_wave_sha>>,
+   `{ spec, wave, ids, tasks: { id: { block, handoff, risk } }, diff: <git diff <pre_wave_sha>>,
    wiringEvidence: <the wiring section of wave-finish's output>, design: <design.md>, team: <true in /spec-team> }`
    (`block` from the args file, `pre_wave_sha` from `$SS get <spec> execution.pre_wave_sha`).
-   Team mode runs one `spec-tester` per task first; it always ends with one Opus `spec-reviewer`.
+   Review depth follows each task's story risk: `high` deep, `normal` standard, `low` neither tester
+   nor reviewer (a wave of only low-risk tasks skips the review). Team mode runs one `spec-tester` per
+   non-low task first.
 2. Write `review.report` to `evidence/reviews/wave-N.md` and each `review.critical` entry to
    `handoffs/security-T-X-critical.md`; add the counts to `security.findings` with `$SS set`.
 3. Tester failures and CRITICAL findings: `spec-debugger` (max 2 per issue), then `$SS wave-finish`
@@ -105,7 +107,13 @@ committed by `wave-commit`.
 4. `$SS wave-commit <spec> [--fail <ids still rejected>]`: marks tasks completed (wired yes/n/a) or
    failed, clears the batch and makes the single wave commit. Then `$SS hook <spec> task_complete T-X completed`
    per completed task and `$SS progress <spec> "Wave N done" "<done>/<total>"`.
-5. **Stuck tasks** (`failures >= 3`): if `decomposed` is already true -> `--status skipped` and log
+5. **Docs for the wave**: if a completed task changed user-facing behaviour (UI, API, CLI, config),
+   dispatch `spec-documenter` in incremental mode with the one-line task summaries
+   (`$SS summary <spec>`), `decisions.md` and the changed files: "update the project's docs (`docs/`,
+   or the path `$SS get <spec> docs_path` names) for these changes only; Edit existing pages, create a
+   page only for a new feature". Commit with `git commit -m "docs(<spec>): wave N"`. Skip it for waves
+   with only internal changes.
+6. **Stuck tasks** (`failures >= 3`): if `decomposed` is already true -> `--status skipped` and log
    `AUTO-SKIP`. Otherwise dispatch `spec-tasker` to split it into 2-3 tasks with non-overlapping
    Files, new IDs after the max existing, `decomposed_from: T-X`; set the original's `Status` to
    `decomposed` in tasks.md, `$SS set <spec> tasks.T-X.decomposed true`, `$SS sync-tasks`, `$SS integrity --update`.
@@ -117,11 +125,16 @@ resume it.
 
 ```
 $SS complete <spec> && { $SS phase <spec> executed; $SS hook <spec> spec_complete completed; }
+$SS trace <spec> --write                 # requirement -> task -> test -> doc matrix, gaps listed
 $SS exec-end <spec>
 ```
 
-Then print `$SS status <spec>` and suggest `/spec-accept`, `/spec-security-audit`, `/spec-docs`,
-`gh pr create --head spec/<spec>`.
+Fix doc gaps from the trace with one more incremental documenter pass. Then add the owner sign-off item
+(the owner answers it when they review; `/spec-ship` requires it):
+`$SS decide <spec> add --kind open_question --area other --text "Accept <spec> as built (traceability.md)?" --recommended "accept"`.
+
+Print `$SS status <spec>` and `$SS timing <spec>`, and suggest `/spec-ship` (or `/spec-accept` for a
+full acceptance run, `/spec-security-audit` for high-risk specs).
 
 If the invocation is single-iteration (`/spec-exec`, `/spec-quick`, or `--max-iterations` reached),
 still run `$SS exec-end <spec>` before stopping and report `$SS status <spec>`.

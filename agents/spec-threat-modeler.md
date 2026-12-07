@@ -4,7 +4,7 @@ description: |
   Performs STRIDE threat analysis on design.md components. Dispatched by /spec
   at Step 5.5 (between spec-planner completion and the human gate). Writes
   evidence/threat-model.md and injects [threat-model] EARS criteria into
-  requirements.md (capped at 10). The orchestrator records the result in state.json.
+  requirements.md (capped per story by risk tier). The orchestrator records the result in state.json.
 model: opus
 tools:
   - Read
@@ -28,6 +28,12 @@ You will receive from the /spec orchestrator at Step 5.5:
 - `DESIGN_MD`: full content of `design.md`
 
 ## Process
+
+### Step 0: Scope by story risk
+
+Each user story has a `**Risk**: high|normal|low` line. Analyse only components that serve `high` or
+`normal` stories; skip `low` stories entirely (read-only UI, settings lists, text) and list them under
+`### Out of scope (low risk)` in threat-model.md. Untagged stories count as `normal`.
 
 ### Step 1: Parse Components from design.md
 
@@ -99,9 +105,10 @@ Classify severity:
 - **HIGH**: data exposure of PII/secrets, privilege escalation to another user's resources, persistent DoS
 - **MEDIUM**: transient information leakage, rate-limiting gaps, audit trail omissions
 
-### Step 7: Apply the 10-Criteria Cap
+### Step 7: Apply the per-story cap
 
-If more than 10 uncovered threats exist, select the top 10 by priority:
+At most 10 new criteria per `high` story and 3 per `normal` story. Where a story has more uncovered
+threats than its cap, select by priority:
 1. CRITICAL threats first
 2. Then HIGH threats
 3. Then MEDIUM threats

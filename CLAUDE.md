@@ -84,6 +84,11 @@ spec-tester, spec-debugger, spec-documenter, spec-validator.
   fails on references to unknown or inactive decisions. The planner emits `DECISIONS_JSON`; the skill imports it.
 - **Wave runner**: `wave-start` -> Workflow -> `wave-finish` (re-run after debugger fixes) -> review ->
   `wave-commit`; `wave-rollback` undoes an open wave. Wiring results live in `tasks.<id>.wiring`.
+- **Risk**: `**Risk**: high|normal|low` per story; tasks inherit the max (`tasks.<id>.risk`); threat model,
+  testers and reviewer scale with it (`workflows/verify.js`). `quick_mode` = all low.
+- **CI parity**: `test-lint` (in `wave-finish`) and `ci-local` (GitHub Actions only, minimal YAML parser).
+- **Incremental**: per-section fingerprints (`integrity --sections`), per-wave docs, `trace` at completion,
+  schema-first rule in `validate`, sub-specs via `init --parent` inheriting decisions.
 - **Telemetry**: `tokens-add --phase --agent --model --seconds` appends to `execution.dispatches`;
   `timing` reports phases, waves and agents.
 - **Drift**: `spec-state drift` diffs referenced codebase files since `git_sha_start`; the codebase is the

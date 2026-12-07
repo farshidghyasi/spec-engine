@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -253,6 +254,9 @@ def cmd_init(a) -> None:
     os.chmod(d / "init.sh", 0o755)
     state = load_state(name)
     state["quick_mode"] = bool(a.quick)
+    if a.parent:
+        resolve_spec(a.parent)
+        state["parent_spec"] = a.parent
     state["reproducibility"]["git_sha_start"] = git("rev-parse", "HEAD") or None
     append_log(state, "spec_initialized", quick=bool(a.quick))
     save_state(name, state)
@@ -318,16 +322,30 @@ def cmd_integrity(a) -> None:
     current = {f"{f}_sha256": sha256(d / f"{f}.md") for f in ("requirements", "design", "tasks")}
     stored = state.setdefault("integrity", {})
     changed = [k for k, v in current.items() if stored.get(k) and stored.get(k) != v]
+    sections = spec_sections(name)
+    old_sec = stored.get("sections") or {}
+    sec_changed = sorted([k for k, v in sections.items() if old_sec and old_sec.get(k) != v] +
+                         [k for k in old_sec if k not in sections], key=str)
     if a.update:
         stored.update(current)
+        stored["sections"] = sections
         stored["computed_at"] = now()
         if changed:
-            append_log(state, "integrity_updated", details="changed: " + ", ".join(changed))
+            append_log(state, "integrity_updated", details="changed: " + ", ".join(sec_changed or changed))
         save_state(name, state)
         print("integrity updated")
         return
+    if a.sections:
+        print(json.dumps({"baseline": bool(old_sec), "changed": sec_changed,
+                          "affected": affected_sections(name, sec_changed) if sec_changed else []}, indent=2))
+        return
     if changed:
         print("integrity MISMATCH: " + ", ".join(changed))
+        if sec_changed:
+            print("changed sections: " + ", ".join(sec_changed))
+            aff = affected_sections(name, sec_changed)
+            if aff:
+                print("sections that refer to them: " + ", ".join(aff))
         sys.exit(1)
     print("integrity ok")
 
@@ -355,6 +373,7 @@ def cmd_sync_tasks(a) -> None:
     if not tasks:
         die("tasks.md has no '### T-x:' headings")
     waves = compute_waves(tasks)
+    stories = parse_stories(name)
     old = state.get("tasks") or {}
     new_tasks: dict[str, dict] = {}
     for tid, t in tasks.items():
@@ -370,9 +389,11 @@ def cmd_sync_tasks(a) -> None:
             "failures": prev.get("failures", 0),
             "files": task_files(t),
             "dependencies": task_deps(t),
+            "risk": task_risk(t, stories, bool(state.get("quick_mode"))),
         }
-        if prev.get("decomposed"):
-            new_tasks[tid]["decomposed"] = True
+        for keep in ("decomposed", "summary", "wiring"):
+            if prev.get(keep):
+                new_tasks[tid][keep] = prev[keep]
     max_wave = max(waves.values())
     state["tasks"] = new_tasks
     state["waves"] = [{"wave": w, "tasks": [tid for tid, tw in waves.items() if tw == w]} for w in range(max_wave + 1)]
@@ -431,6 +452,7 @@ def cmd_validate(a) -> None:
             target = wire.split("—")[0].split(" - ")[0].strip().strip("`")
             if target and target not in task_files(t):
                 errors.append(f"{tid}: Wire into target '{target}' is not in its Files list")
+    errors += schema_order_errors(tasks, waves)
     errors += decision_ref_errors(name)
     if errors:
         print("\n".join("ERROR: " + e for e in errors))
@@ -1067,7 +1089,7 @@ def cmd_wave_start(a) -> None:
             pass
     wargs = {
         "spec": name, "wave": w, "groups": b["groups"], "sequential": b["sequential"],
-        "tasks": {tid: {"block": task_block(name, tid), "files": tasks[tid].get("files", []),
+        "tasks": {tid: {"block": task_block(name, tid), "files": tasks[tid].get("files", []), "risk": tasks[tid].get("risk", "normal"),
                         "wireInto": parse_tasks_md(name)[tid]["fields"].get("wire into", "")} for tid in ids},
         "summary": summary_text(name, state), "manifest": manifest_text(state),
         "lessons": lessons, "fullSpec": full,
@@ -1159,13 +1181,16 @@ def cmd_wave_finish(a) -> None:
 
     live = [tid for tid in ids if tasks[tid].get("status") == "in_progress"]
     changed = [f for f in changed if Path(f).is_file()]
+    found = lint_files(changed)
+    if found:
+        problems.append("test-lint (these fail in CI, not locally):\n" + "\n".join("  " + x for x in found))
     g = self_cmd("run-gates", name, "--wave", str(w), *(["--changed", *changed] if changed else []))
     gate_out = g.stdout.strip()
     if g.returncode != 0:
         problems.append(f"gates failed (evidence in {spec_dir(name) / 'evidence/tests'}):\n{gate_out}")
-    wiring_fail = []
+    wiring_fail, wiring_out = [], ""
     if live:
-        v = self_cmd("verify-wired", name, *live, "--apply")
+        wiring_out = self_cmd("verify-wired", name, *live, "--apply").stdout.strip()
         state = load_state(name)
         tasks = state["tasks"]
         wiring_fail = [tid for tid in live if tasks[tid].get("wired") == "pending"]
@@ -1183,6 +1208,8 @@ def cmd_wave_finish(a) -> None:
     for n in notes:
         print(n)
     print(gate_out or "gates: none run")
+    if wiring_out:
+        print("\n" + wiring_out)
     if not problems:
         print(f"\nOK. NEXT: review the wave (workflows/verify.js), then: spec-state wave-commit {name} [--fail T-x ...]")
         return
@@ -1327,6 +1354,7 @@ DECISION_STATUSES = ["proposed", "approved", "rejected", "withdrawn", "supersede
 DECISION_INACTIVE = {"rejected", "withdrawn", "superseded"}
 DECISION_AREAS = ["money", "security", "data", "ux", "other"]
 DECISION_REF = re.compile(r"\b(?:OD|PD|OQ)-\d+\b")
+INHERITED: list[dict] = []  # parent's decisions while a sub-spec's log is edited (keeps ids unique)
 DECISION_FILES = ["requirements.md", "design.md", "tasks.md", "evidence/threat-model.md"]
 
 
@@ -1387,7 +1415,7 @@ def new_decision(ds: list[dict], kind: str, fields: dict, by: str | None, source
         if any(x["id"] == did for x in ds):
             die(f"decision {did} already exists")
     else:
-        n = max([int(x["id"].split("-")[1]) for x in ds if x["id"].startswith(prefix + "-")] + [0]) + 1
+        n = max([int(x["id"].split("-")[1]) for x in ds + INHERITED if x["id"].startswith(prefix + "-")] + [0]) + 1
         did = f"{prefix}-{n}"
     if not fields.get("text"):
         die("decision text is required")
@@ -1411,6 +1439,7 @@ def new_decision(ds: list[dict], kind: str, fields: dict, by: str | None, source
 
 def cmd_decide(a) -> None:
     name = resolve_spec(a.spec)
+    INHERITED[:] = parent_decisions(name)
     ds = load_decisions(name)
     byid = {d["id"]: d for d in ds}
     state = load_state(name)
@@ -1520,8 +1549,17 @@ def cmd_decision_impact(a) -> None:
         print(f"\nStories {', '.join(stories)} are covered by tasks: {', '.join(cov) or '-'}")
 
 
+def parent_decisions(name: str) -> list[dict]:
+    """Decisions a sub-spec inherits from its parent (state.parent_spec), read-only."""
+    parent = get_path(load_state(name), "parent_spec")
+    if not parent or not (SPECS_DIR / parent).is_dir():
+        return []
+    return load_decisions(parent)
+
+
 def decision_ref_errors(name: str) -> list[str]:
-    ds = {d["id"]: d for d in load_decisions(name)}
+    own = load_decisions(name)
+    ds = {d["id"]: d for d in parent_decisions(name) + own}  # a child's own id wins over the parent's
     if not ds:
         return []
     errs = []
@@ -1573,6 +1611,10 @@ def cmd_gate_sheet(a) -> None:
     pd = sum(1 for d in ds if d["kind"] != "open_question")
     oq = len(ds) - pd
     print(f"# Design gate: {name}\n\n{pd} defaults (pre-approved below) and {oq} open questions.\n")
+    inherited = [d for d in parent_decisions(name) if d["status"] == "approved"]
+    if inherited:
+        print(f"Inherited from {get_path(load_state(name), 'parent_spec')}: {len(inherited)} approved decisions "
+              f"({', '.join(d['id'] for d in inherited)}); change them in the parent.\n")
     for area in DECISION_AREAS:
         sel = [d for d in ds if d.get("area", "other") == area]
         if not sel:
@@ -1587,6 +1629,484 @@ def cmd_gate_sheet(a) -> None:
                 print(f"  - if rejected: {d['consequence']}")
         print()
     print("Reply \"approve all\" or \"approve all except PD-n, ...\"; open questions [?] are asked next.")
+
+
+# ---------------------------------------------------------------- stories, risk, sections
+
+STORY_HEAD_RE = re.compile(r"^###\s+(US-\d+)\s*:?\s*(.*)$")
+RISK_LINE_RE = re.compile(r"^\*\*Risk\*\*\s*:\s*(high|normal|low)\b", re.I)
+RISK_ORDER = {"low": 0, "normal": 1, "high": 2}
+
+
+def parse_stories(name: str) -> dict[str, dict]:
+    """{US-n: {title, risk, text}} from requirements.md. Untagged stories are 'normal'."""
+    p = spec_dir(name) / "requirements.md"
+    if not p.exists():
+        return {}
+    stories: dict[str, dict] = {}
+    cur = None
+    for line in p.read_text().splitlines():
+        m = STORY_HEAD_RE.match(line)
+        if m:
+            cur = stories[m.group(1)] = {"title": m.group(2).strip(), "risk": "normal", "lines": [line]}
+            continue
+        if cur is None:
+            continue
+        if line.startswith("## ") or (line.startswith("### ") and not STORY_HEAD_RE.match(line)):
+            cur = None
+            continue
+        cur["lines"].append(line)
+        r = RISK_LINE_RE.match(line.strip())
+        if r:
+            cur["risk"] = r.group(1).lower()
+    for s in stories.values():
+        s["text"] = "\n".join(s.pop("lines")).strip()
+    return stories
+
+
+def task_stories(t: dict) -> list[str]:
+    return re.findall(r"\bUS-\d+\b", t["fields"].get("covers", ""))
+
+
+def task_risk(t: dict, stories: dict[str, dict], quick: bool) -> str:
+    if quick:
+        return "low"  # ponytail: quick_mode is kept only as "every story is low risk"
+    tiers = [stories[s]["risk"] for s in task_stories(t) if s in stories]
+    return max(tiers, key=RISK_ORDER.get) if tiers else "normal"
+
+
+def cmd_risk(a) -> None:
+    """Risk tier per story and per task; --record logs the tiers as one planner default for the gate."""
+    name = resolve_spec(a.spec)
+    stories = parse_stories(name)
+    if not stories:
+        die("requirements.md has no '### US-n' stories")
+    summary = ", ".join(f"{sid} {s['risk']}" for sid, s in stories.items())
+    for sid, s in stories.items():
+        print(f"{sid:<6} {s['risk']:<7} {s['title'][:80]}")
+    state = load_state(name)
+    tasks = state.get("tasks") or {}
+    if tasks:
+        by = {r: [tid for tid, t in tasks.items() if t.get("risk") == r] for r in ("high", "normal", "low")}
+        print("\ntasks: " + "; ".join(f"{r}: {', '.join(ids) or '-'}" for r, ids in by.items()))
+    if a.record:
+        ds = load_decisions(name)
+        text = f"Review depth by story risk: {summary}"
+        cur = [d for d in ds if d["text"].startswith("Review depth by story risk:") and d["status"] not in DECISION_INACTIVE]
+        if cur and cur[-1]["text"] == text:
+            print(f"\nrisk tiers already recorded as {cur[-1]['id']}")
+            return
+        d = new_decision(ds, "planner_default", {
+            "text": text, "area": "security", "recommended": "as listed",
+            "consequence": "high: full threat model and Opus review; normal: threat model, light review; low: gates and wiring only",
+            "supersedes": cur[-1]["id"] if cur else None}, "planner", "risk detection")
+        if cur:
+            cur[-1]["status"], cur[-1]["superseded_by"] = "superseded", d["id"]
+        save_decisions(name, ds)
+        print(f"\nrecorded as {d['id']}" + (f" (supersedes {cur[-1]['id']})" if cur else ""))
+
+
+SECTION_SPLIT = {"requirements.md": re.compile(r"^###\s+(US-\d+)"), "design.md": re.compile(r"^##\s+(.+?)\s*$"),
+                 "tasks.md": re.compile(r"^###\s+(T-[A-Za-z0-9]+)")}
+
+
+def spec_sections(name: str) -> dict[str, str]:
+    """{section id: sha256} per story, design `##` section and task. Text before the first id is '<file>:head'."""
+    out: dict[str, str] = {}
+    for fname, rx in SECTION_SPLIT.items():
+        p = spec_dir(name) / fname
+        if not p.exists():
+            continue
+        cur, buf = f"{fname}:head", []
+        for line in p.read_text().splitlines():
+            m = rx.match(line)
+            if m:
+                out[cur] = hashlib.sha256("\n".join(buf).encode()).hexdigest()
+                cur = m.group(1) if fname != "design.md" else f"design:{m.group(1)}"
+                buf = []
+            buf.append(line)
+        out[cur] = hashlib.sha256("\n".join(buf).encode()).hexdigest()
+    return out
+
+
+def affected_sections(name: str, changed: list[str]) -> list[str]:
+    """Sections that refer to changed ones: design sections and tasks citing a changed story, tasks citing
+    a changed design section's stories, and every task in a changed story's Covers."""
+    stories = {c for c in changed if c.startswith("US-")}
+    d = spec_dir(name) / "design.md"
+    out: set[str] = set()
+    if d.exists():
+        cur = None
+        for line in d.read_text().splitlines():
+            m = SECTION_SPLIT["design.md"].match(line)
+            if m:
+                cur = f"design:{m.group(1)}"
+            elif cur and cur in changed:
+                stories |= set(re.findall(r"\bUS-\d+\b", line))
+        cur = None
+        for line in d.read_text().splitlines():
+            m = SECTION_SPLIT["design.md"].match(line)
+            if m:
+                cur = f"design:{m.group(1)}"
+            elif cur and set(re.findall(r"\bUS-\d+\b", line)) & stories:
+                out.add(cur)
+    if (spec_dir(name) / "tasks.md").exists():
+        for tid, t in parse_tasks_md(name).items():
+            if set(task_stories(t)) & stories:
+                out.add(tid)
+    return sorted(out - set(changed), key=str)
+
+
+# ---------------------------------------------------------------- schema first
+
+SCHEMA_FILE_RE = re.compile(
+    r"(^|/)(migrations?|alembic|drizzle|prisma|db/schema|schema)(/|$)|(^|/)schema\.[a-z]+$|\.prisma$|\.sql$"
+    r"|(^|/)(contracts?|shared/types)(/|\.)|(^|/)models\.py$")
+
+
+def schema_order_errors(tasks: dict[str, dict], waves: dict[str, int]) -> list[str]:
+    """Schema, migration and shared-contract tasks must come first: they may only depend on other such
+    tasks, and no earlier-wave task may build on the same story before them."""
+    # ponytail: path heuristics; make the pattern configurable if a project's layout defeats it
+    is_schema = {tid: any(SCHEMA_FILE_RE.search(f) for f in task_files(t)) for tid, t in tasks.items()}
+    errs = []
+    for tid, t in tasks.items():
+        if not is_schema[tid] or waves[tid] == 0:
+            continue
+        files = [f for f in task_files(t) if SCHEMA_FILE_RE.search(f)]
+        blockers = [d for d in task_deps(t) if not is_schema.get(d)]
+        if blockers:
+            errs.append(f"{tid} changes schema/contract file(s) {', '.join(files)} in wave {waves[tid]} because it depends "
+                        f"on non-schema task(s) {', '.join(blockers)}: drop those dependencies so it runs first")
+        early = [o for o, ot in tasks.items() if waves[o] < waves[tid] and not is_schema[o]
+                 and set(task_stories(ot)) & set(task_stories(t))]
+        if early:
+            errs.append(f"{tid} changes schema/contract file(s) {', '.join(files)} in wave {waves[tid]}, after "
+                        f"{', '.join(early)} built on the same stories: move {tid} to an earlier wave")
+    return errs
+
+
+# ---------------------------------------------------------------- test-lint
+
+CLIENT_MARK_RE = re.compile(r"""^\s*['"]use client['"]""", re.M)
+SERVER_ONLY_MODULES = re.compile(r"^(node:)?(fs|fs/promises|child_process|net|tls|pg|postgres|mysql2?|better-sqlite3|sqlite3|"
+                                 r"mongodb|mongoose|ioredis|redis|@prisma/client|drizzle-orm/(node-postgres|postgres-js|mysql2|better-sqlite3)|"
+                                 r"server-only|@neondatabase/serverless)$")
+IMPORT_RE = re.compile(r"""(?:import\s[^'"]*?from\s*|import\s*\(\s*|require\s*\(\s*|export\s[^'"]*?from\s*|import\s+)['"]([^'"]+)['"]""")
+LINT_RULES = [
+    ("hardcoded-db-url", re.compile(r"\b(postgres(ql)?|mysql|mongodb(\+srv)?|redis)://[^\s'\"`]+"),
+     "hard-coded database URL; read process.env.DATABASE_URL (CI sets its own)"),
+    ("hardcoded-db-port", re.compile(r"\b(localhost|127\.0\.0\.1):(543\d|3306|3307|27017|6379)\b"),
+     "hard-coded database host:port; CI maps services to different ports, read DATABASE_URL"),
+    ("hardcoded-seeded-id", re.compile(r"""['"][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}['"]""", re.I),
+     "literal UUID in a test; seeded ids differ in CI, create the row in the test and use its id"),
+    ("partial-fake-clock", re.compile(r"useFakeTimers\s*\(\s*\{[^)]*toFake", re.S),
+     "partly fake clock (toFake); fake all timers or none"),
+]
+DB_READ_RE = re.compile(r"\b(findFirst|findUnique|findMany|selectFrom|\.select\(|\.query\.\w+\.find|SELECT\s)", re.I)
+DB_WRITE_RE = re.compile(r"\b(insert|create|createMany|upsert|seed|INSERT\s|factory|fixture)", re.I)
+
+
+def resolve_import(src: Path, spec: str) -> Path | None:
+    if spec.startswith("."):
+        base = (src.parent / spec)
+    elif spec.startswith("@/") or spec.startswith("~/"):
+        base = (Path("src") if Path("src").is_dir() else Path(".")) / spec[2:]
+    else:
+        return None
+    for cand in (base, *[base.with_name(base.name + e) for e in (".ts", ".tsx", ".js", ".jsx", ".mjs")],
+                 *[base / f"index{e}" for e in (".ts", ".tsx", ".js", ".jsx")]):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def server_import_chain(start: Path, depth: int = 6) -> list[str] | None:
+    """Import chain from a client file to a server-only module, following relative and @/ imports."""
+    seen, frontier = {start.resolve()}, [(start, [str(start)])]
+    for _ in range(depth):
+        nxt = []
+        for f, chain in frontier:
+            try:
+                text = f.read_text(errors="ignore")
+            except OSError:
+                continue
+            for spec in IMPORT_RE.findall(text):
+                if SERVER_ONLY_MODULES.match(spec):
+                    return chain + [spec]
+                r = resolve_import(f, spec)
+                if r and r.resolve() not in seen:
+                    seen.add(r.resolve())
+                    nxt.append((r, chain + [str(r)]))
+        frontier = nxt
+    return None
+
+
+def lint_files(files: list[str]) -> list[str]:
+    out = []
+    for f in files:
+        p = Path(f)
+        if not p.is_file() or p.suffix not in SOURCE_EXT:
+            continue
+        text = p.read_text(errors="ignore")
+        if is_test_path(p):
+            for i, line in enumerate(text.splitlines(), 1):
+                for rule, rx, msg in LINT_RULES[:3]:
+                    if rx.search(line) and "DATABASE_URL" not in line:
+                        out.append(f"{f}:{i}: {rule}: {msg}")
+            if LINT_RULES[3][1].search(text):
+                out.append(f"{f}: {LINT_RULES[3][0]}: {LINT_RULES[3][2]}")
+            if re.search(r"useFakeTimers", text) and re.search(r"new Promise\([^)]*setTimeout", text):
+                out.append(f"{f}: real-wait-under-fake-timers: awaits a real setTimeout while timers are faked")
+            if DB_READ_RE.search(text) and not DB_WRITE_RE.search(text):
+                out.append(f"{f}: depends-on-existing-rows: reads the database but never creates its own rows")
+        elif CLIENT_MARK_RE.search(text):
+            chain = server_import_chain(p)
+            if chain:
+                out.append(f"{f}: server-import-in-client: {' -> '.join(chain)}")
+    return out
+
+
+def cmd_test_lint(a) -> None:
+    """Catch the CI-only failure classes locally (DB ports/URLs, seeded ids, existing rows, clocks, server imports)."""
+    name = resolve_spec(a.spec)
+    files = a.files
+    if not files:
+        base = get_path(load_state(name), "execution.pre_wave_sha") or get_path(load_state(name), "reproducibility.git_sha_start")
+        files = sorted(set((git("diff", "--name-only", base) if base else "").splitlines()) | set(dirty_files()))
+    found = lint_files(files)
+    if found:
+        print("TEST-LINT FAIL\n" + "\n".join("  " + x for x in found))
+        sys.exit(1)
+    print(f"test-lint ok ({len(files)} files)")
+
+
+# ---------------------------------------------------------------- ci-local
+
+def parse_yaml(text: str):
+    """Minimal YAML for CI workflows: block maps/lists, scalars, | and > blocks, [a, b] flow lists, comments.
+    ponytail: not a YAML implementation; anchors, multi-docs and flow maps are unsupported."""
+    lines = []
+    for raw in text.splitlines():
+        if raw.strip().startswith("#") or not raw.strip():
+            lines.append((None, raw))
+            continue
+        lines.append((len(raw) - len(raw.lstrip(" ")), raw))
+
+    def scalar(v: str):
+        v = v.strip()
+        q = re.match(r"""^(['"])(.*?)\1\s*(#.*)?$""", v)
+        if q:
+            return q.group(2)
+        v = re.sub(r"\s+#.*$", "", v).strip()
+        if v.startswith("[") and v.endswith("]"):
+            return [scalar(x) for x in v[1:-1].split(",") if x.strip()]
+        return v
+
+    pos = 0
+
+    def block_text(indent: int, fold: bool) -> str:
+        nonlocal pos
+        body, ind = [], None
+        while pos < len(lines):
+            n, raw = lines[pos]
+            if n is not None and n <= indent:
+                break
+            if n is not None and ind is None:
+                ind = n
+            body.append(raw[ind:] if ind is not None and len(raw) >= ind else "")
+            pos += 1
+        while body and not body[-1].strip():
+            body.pop()
+        return (" ".join(b for b in body) if fold else "\n".join(body)) + "\n"
+
+    def parse(indent: int):
+        nonlocal pos
+        while pos < len(lines) and lines[pos][0] is None:
+            pos += 1
+        if pos >= len(lines):
+            return None
+        n, raw = lines[pos]
+        if raw.lstrip().startswith("- ") or raw.strip() == "-":
+            out = []
+            while pos < len(lines):
+                n, raw = lines[pos]
+                if n is None:
+                    pos += 1
+                    continue
+                if n < indent or not (raw.lstrip().startswith("- ") or raw.strip() == "-") or n != indent:
+                    break
+                item = raw.lstrip()[2:] if raw.strip() != "-" else ""
+                if not item.strip():
+                    pos += 1
+                    out.append(parse(n + 1))
+                elif re.match(r"^[\w.-]+\s*:(\s|$)", item):
+                    # "- key: v" starts a map whose keys sit at n + 2
+                    lines[pos] = (n + 2, " " * (n + 2) + item)
+                    out.append(parse(n + 2))
+                else:
+                    pos += 1
+                    out.append(scalar(item))
+            return out
+        out = {}
+        while pos < len(lines):
+            n, raw = lines[pos]
+            if n is None:
+                pos += 1
+                continue
+            if n < indent or n != indent:
+                break
+            m = re.match(r"^\s*([^:#]+?|\"[^\"]+\"|'[^']+')\s*:(?:\s+(.*))?$", raw)
+            if not m:
+                break
+            key, val = scalar(m.group(1)), (m.group(2) or "").strip()
+            pos += 1
+            if val in ("|", "|-", "|+", ">", ">-", ">+"):
+                out[key] = block_text(n, val.startswith(">"))
+            elif val and not val.startswith("#"):
+                out[key] = scalar(val)
+            else:
+                while pos < len(lines) and lines[pos][0] is None:
+                    pos += 1
+                out[key] = parse(lines[pos][0]) if pos < len(lines) and lines[pos][0] > n else None
+        return out
+
+    return parse(0)
+
+
+EXPR_RE = re.compile(r"\$\{\{\s*([^}]+?)\s*\}\}")
+
+
+def ci_env(*layers) -> tuple[dict, list[str]]:
+    env, unresolved = {}, []
+    for layer in layers:
+        for k, v in (layer or {}).items():
+            v = str(v)
+            for expr in EXPR_RE.findall(v):
+                if expr.startswith("env."):
+                    v = v.replace("${{ " + expr + " }}", env.get(expr[4:], "")).replace("${{" + expr + "}}", env.get(expr[4:], ""))
+                else:
+                    unresolved.append(f"{k}: ${{{{ {expr} }}}}")
+            env[str(k)] = v
+    return env, unresolved
+
+
+def cmd_ci_local(a) -> None:
+    """Run the project's GitHub Actions run-steps locally with the CI environment."""
+    name = resolve_spec(a.spec)
+    wfs = sorted(Path(".github/workflows").glob("*.y*ml")) if not a.workflow else [Path(a.workflow)]
+    if not wfs:
+        other = [f for f in (".gitlab-ci.yml", ".circleci/config.yml", "Jenkinsfile", "azure-pipelines.yml",
+                             "bitbucket-pipelines.yml", ".travis.yml") if Path(f).exists()]
+        print(f"unsupported CI: {', '.join(other)} (ci-local reads .github/workflows/*.yml only); run its steps by hand"
+              if other else "no CI configuration found (.github/workflows/*.yml); nothing to run")
+        sys.exit(2)
+    evid = spec_dir(name) / "evidence" / "tests"
+    evid.mkdir(parents=True, exist_ok=True)
+    port_map = dict(pm.split(":", 1) for pm in a.port_map or [])
+    failed, ran = [], 0
+    for wf in wfs:
+        doc = parse_yaml(wf.read_text()) or {}
+        for job_id, job in (doc.get("jobs") or {}).items():
+            if a.job and job_id not in a.job or not isinstance(job, dict):
+                continue
+            env, unresolved = ci_env(doc.get("env"), job.get("env"))
+            for sname, svc in (job.get("services") or {}).items():
+                for pm in (svc or {}).get("ports") or []:
+                    host = str(pm).split(":")[0]
+                    local = port_map.get(host, host)
+                    with socket.socket() as s:
+                        s.settimeout(0.5)
+                        up = s.connect_ex(("127.0.0.1", int(local))) == 0
+                    print(f"[{job_id}] service {sname}: CI port {host} -> localhost:{local} {'up' if up else 'NOT REACHABLE'}")
+                    if not up:
+                        failed.append(f"{wf.name}:{job_id}: service {sname} not reachable on localhost:{local} "
+                                      f"(start it, or --port-map {host}:<local port>)")
+            for k, v in list(env.items()):
+                for host, local in port_map.items():
+                    env[k] = re.sub(rf"(localhost|127\.0\.0\.1):{host}\b", rf"\1:{local}", env[k])
+            log = [f"# {wf.name} / {job_id}"]
+            for i, step in enumerate(job.get("steps") or [], 1):
+                if not isinstance(step, dict):
+                    continue
+                label = step.get("name") or (step.get("run") or step.get("uses") or "").splitlines()[0][:60]
+                if "run" not in step:
+                    print(f"[{job_id}] skip {i}: uses {step.get('uses')}")
+                    continue
+                senv, un = ci_env(env, step.get("env"))
+                unresolved += un
+                cmd = str(step["run"])
+                if a.skip and (re.search(a.skip, cmd) or re.search(a.skip, str(step.get("name", "")))):
+                    print(f"[{job_id}] skip {i}: {label} (--skip)")
+                    continue
+                if EXPR_RE.search(cmd):
+                    print(f"[{job_id}] skip {i}: {label} (uses ${{{{ }}}} expressions)")
+                    continue
+                if a.dry_run:
+                    print(f"[{job_id}] would run {i}: {label}")
+                    continue
+                print(f"[{job_id}] run {i}: {label}")
+                ran += 1
+                r = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd], capture_output=True, text=True,
+                                   env={**os.environ, "CI": "true", "GITHUB_ACTIONS": "true", **senv},
+                                   cwd=step.get("working-directory") or None, timeout=a.timeout)
+                log.append(f"$ {cmd}\nexit={r.returncode}\n{(r.stdout + r.stderr)[-20000:]}")
+                if r.returncode != 0:
+                    failed.append(f"{wf.name}:{job_id}: step {i} '{label}' exit {r.returncode}\n{(r.stdout + r.stderr)[-1500:]}")
+                    break  # later steps of the job depend on this one
+            if unresolved:
+                print(f"[{job_id}] unresolved (secrets/matrix are not simulated): {'; '.join(sorted(set(unresolved)))}")
+            if not a.dry_run:
+                (evid / f"ci-local-{wf.stem}-{job_id}.txt").write_text("\n\n".join(log) + "\n")
+    state = load_state(name)
+    append_log(state, "ci_local_failed" if failed else "ci_local_passed", details=f"{ran} steps; " + "; ".join(f.splitlines()[0] for f in failed))
+    save_state(name, state)
+    if failed:
+        print("\nCI-LOCAL FAIL\n" + "\n\n".join(failed))
+        sys.exit(1)
+    print(f"\nci-local ok ({ran} steps run)")
+
+
+# ---------------------------------------------------------------- traceability
+
+def cmd_trace(a) -> None:
+    """Requirement -> task -> test -> doc matrix from tasks.md, state.json and the docs folders."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+    stories = parse_stories(name)
+    md_tasks = parse_tasks_md(name) if (spec_dir(name) / "tasks.md").exists() else {}
+    st_tasks = state.get("tasks") or {}
+    docs = [p for root in (Path("docs"), spec_dir(name) / "docs") if root.is_dir() for p in root.rglob("*.md")]
+    doc_text = {p: p.read_text(errors="ignore") for p in docs}
+    rows, gaps = [], []
+    for sid, s in stories.items():
+        tids = [tid for tid, t in md_tasks.items() if sid in task_stories(t)]
+        done = [tid for tid in tids if st_tasks.get(tid, {}).get("status") == "completed"
+                and st_tasks[tid].get("wired") in ("yes", "n/a")]
+        tests = sorted({f for tid in tids for f in st_tasks.get(tid, {}).get("files", []) if is_test_path(Path(f))})
+        names = {n for tid in tids for f in st_tasks.get(tid, {}).get("files", []) if not is_test_path(Path(f))
+                 for n in extract_exports(Path(f))}
+        hit = sorted(str(p) for p, txt in doc_text.items() if sid in txt or (s["title"] and s["title"] in txt)
+                     or any(re.search(rf"\b{re.escape(n)}\b", txt) for n in names if len(n) > 3))
+        rows.append(f"| {sid} | {s['risk']} | {', '.join(f'{t}{chr(10003) if t in done else chr(8230)}' for t in tids) or '-'} "
+                    f"| {', '.join(tests) or '-'} | {', '.join(hit) or '-'} |")
+        if not tids:
+            gaps.append(f"{sid}: no task covers it")
+        elif len(done) < len(tids):
+            gaps.append(f"{sid}: tasks not done and wired: {', '.join(t for t in tids if t not in done)}")
+        if tids and not tests:
+            gaps.append(f"{sid}: no test file in its tasks")
+        if tids and not hit and s["risk"] != "low":
+            gaps.append(f"{sid}: not mentioned in any docs/*.md")
+    out = [f"# Traceability: {name}", "", f"_Generated by spec-state trace at {now()}._", "",
+           "| Story | Risk | Tasks (✓ done+wired) | Tests | Docs |", "|---|---|---|---|---|", *rows, ""]
+    out += ["## Gaps", ""] + [f"- {g}" for g in gaps] if gaps else ["No gaps."]
+    text = "\n".join(out) + "\n"
+    if a.write:
+        (spec_dir(name) / "traceability.md").write_text(text)
+    print(text)
+    if gaps and a.strict:
+        sys.exit(1)
 
 
 def spec_row(name: str) -> dict:
@@ -1678,14 +2198,14 @@ def main(argv: list[str] | None = None) -> None:
         p.set_defaults(fn=fn)
         return p
 
-    p = add("init", cmd_init, spec=False, help="create spec dir from templates"); p.add_argument("spec"); p.add_argument("--quick", action="store_true"); p.add_argument("--force", action="store_true")
+    p = add("init", cmd_init, spec=False, help="create spec dir from templates"); p.add_argument("spec"); p.add_argument("--quick", action="store_true"); p.add_argument("--force", action="store_true"); p.add_argument("--parent", help="sub-spec of this spec: inherits its decision log")
     p = add("get", cmd_get, help="read a dotted path from state.json"); p.add_argument("path")
     p = add("set", cmd_set, help="write a dotted path in state.json (value parsed as JSON, else string)"); p.add_argument("path"); p.add_argument("value")
     p = add("log", cmd_log, help="append an audit_log entry"); p.add_argument("event"); p.add_argument("--task"); p.add_argument("--wave", type=int); p.add_argument("--details")
     p = add("progress", cmd_progress, help="print + append a progress.log line"); p.add_argument("event"); p.add_argument("details", nargs="?", default="")
     p = add("phase", cmd_phase, help="set lifecycle phase"); p.add_argument("new")
     p = add("phase-gate", cmd_phase_gate, help="exit 1 unless phase >= required"); p.add_argument("required", choices=PHASES)
-    p = add("integrity", cmd_integrity, help="check (or --update) SHA256 manifest of spec files"); p.add_argument("--update", action="store_true")
+    p = add("integrity", cmd_integrity, help="check (or --update) SHA256 of spec files and of each story/design section/task"); p.add_argument("--update", action="store_true"); p.add_argument("--sections", action="store_true", help="JSON: changed sections and the sections that refer to them")
     add("drift", cmd_drift, help="exit 1 if referenced codebase files changed since git_sha_start")
     add("sync-tasks", cmd_sync_tasks, help="parse tasks.md -> state.json tasks/waves (Kahn)")
     add("validate", cmd_validate, help="structural checks between tasks.md and state.json")
@@ -1720,6 +2240,10 @@ def main(argv: list[str] | None = None) -> None:
     p = add("decisions", cmd_decisions, help="list the decision log; --check validates references in spec files"); p.add_argument("--status", choices=DECISION_STATUSES); p.add_argument("--json", action="store_true"); p.add_argument("--check", action="store_true"); p.add_argument("--render", action="store_true", help="regenerate decisions.md")
     p = add("decision-impact", cmd_decision_impact, spec=False, help="where a decision is referenced, and the tasks covering those stories"); p.add_argument("spec"); p.add_argument("id")
     add("gate-sheet", cmd_gate_sheet, help="one-page design-gate sheet of proposed decisions by risk area")
+    p = add("risk", cmd_risk, help="risk tier per story (**Risk**: in requirements.md) and per task"); p.add_argument("--record", action="store_true", help="record the tiers in the decision log")
+    p = add("test-lint", cmd_test_lint, help="catch CI-only test failures locally (default: files changed since the wave/spec start)"); p.add_argument("--files", nargs="*", default=[])
+    p = add("ci-local", cmd_ci_local, help="run .github/workflows run-steps locally with the CI env"); p.add_argument("--workflow"); p.add_argument("--job", nargs="*"); p.add_argument("--port-map", nargs="*", help="CI:local, e.g. 5432:5434"); p.add_argument("--dry-run", action="store_true"); p.add_argument("--timeout", type=int, default=1800); p.add_argument("--skip", help="regex: skip steps whose name or command matches (e.g. 'apt-get|Install')")
+    p = add("trace", cmd_trace, help="requirement -> task -> test -> doc matrix"); p.add_argument("--write", action="store_true", help="write traceability.md"); p.add_argument("--strict", action="store_true", help="exit 1 on gaps")
     add("status", cmd_status, help="human-readable status")
     add("dashboard", cmd_dashboard, spec=False, help="table of all specs")
     add("list", cmd_list, spec=False, help="list spec names")

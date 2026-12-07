@@ -42,6 +42,8 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 5. `$SS sync-tasks <name>` ; `$SS integrity <name> --update` ; `$SS phase <name> validated`.
 6. Read `${CLAUDE_PLUGIN_ROOT}/references/execution-core.md` and run Step 0 through Step 5 until
    `done: true` (quick specs are usually one wave).
+Quick specs are risk tier `low`: gates, test-lint and wiring run; tester and reviewer do not. If the
+change touches money, auth, personal data or a migration, stop and use `/spec` instead.
 7. Report `$SS status <name>` and the changed files. Do not suggest `/spec-accept` or `/spec-docs`.
 
 ## Telemetry

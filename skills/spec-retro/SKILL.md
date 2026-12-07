@@ -22,7 +22,8 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 2. Gather: `$SS summary <spec>`, state.json `audit_log` and `execution` (iterations, tokens, failures
    per task, gate pass/fail events), tasks.md, `git log --oneline <git_sha_start>..HEAD`,
    `evidence/reviews/`.
-3. Compute from the audit log: first-pass gate success rate, debugger invocation rate, regression
+3. Time and cost: `$SS timing <spec>` (phases, waves, agents, slowest dispatches); name the slowest
+   phase and agent in the retro. Compute from the audit log: first-pass gate success rate, debugger invocation rate, regression
    rate (gate_failed on `test`), review rejection rate, wiring downgrade count.
 4. Analyze: what went smoothly, what caused friction (tasks with failures >= 1), root causes, patterns
    to repeat or avoid.
