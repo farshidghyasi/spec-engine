@@ -88,8 +88,7 @@ CLAUDE_FLAGS=(-p --output-format json --plugin-dir "$(cd "$SCRIPT_DIR/.." && pwd
 if [[ "$TEAM" == "true" ]]; then
   PROMPT="/spec-engine:spec-team $SPEC_NAME --max-iterations 1"
 else
-  # the prompt must be the slash command itself: the skill has disable-model-invocation,
-  # so a prose request ("Run /spec-exec") can be refused by the model
+  # the slash command itself is the most reliable prompt for a headless run
   PROMPT="/spec-engine:spec-exec $SPEC_NAME"
 fi
 

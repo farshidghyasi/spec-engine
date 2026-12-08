@@ -1,8 +1,7 @@
 ---
 name: spec-docs
-description: Generate user-facing documentation from spec and implementation
+description: Generate user-facing documentation from spec and implementation. Use when the user asks for documentation of an executed spec.
 argument-hint: "[spec-name] [--output-dir <path>]"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

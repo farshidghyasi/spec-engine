@@ -1,8 +1,7 @@
 ---
 name: spec
-description: Start a new spec-driven development workflow for a feature
+description: Start a new spec-driven development workflow for a feature. Use when the user asks to start a new feature, spec or next stage of work in a spec-engine project.
 argument-hint: "<feature-name> [--consensus]"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

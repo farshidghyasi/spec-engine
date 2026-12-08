@@ -1,8 +1,7 @@
 ---
 name: spec-exec
-description: Execute one spec task iteration (one wave batch) with quality gates
+description: Execute one spec task iteration (one wave batch) with quality gates. Use when the user asks to run the next wave or a single batch of a spec's tasks.
 argument-hint: "[spec-name] [--no-parallel] [--dry-run]"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

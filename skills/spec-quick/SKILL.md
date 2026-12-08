@@ -1,8 +1,7 @@
 ---
 name: spec-quick
-description: Quick spec mode — skip requirements/design for small tasks
+description: Quick spec mode — skip requirements/design for small tasks. Use when the user asks for a small change (1-3 files) in a spec-engine project.
 argument-hint: "<description>"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

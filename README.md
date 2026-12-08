@@ -159,8 +159,9 @@ Three plugin hooks (`hooks/hooks.json`) make the rules structural:
 - **SessionStart hook**: when the project has specs, the dashboard is placed in context so every
   session starts knowing what is in flight.
 
-Execution agents carry `maxTurns` caps, side-effecting skills are `disable-model-invocation: true`
-(only you can start them), and read-only agents stay read-only with the orchestrator persisting output.
+Execution agents carry `maxTurns` caps, release, ship, acceptance, audit and retro skills are
+`disable-model-invocation: true` (only you can start them; planning and build skills can be started by Claude
+and stop at the design, validation and acceptance gates), and read-only agents stay read-only with the orchestrator persisting output.
 
 Wiring and file existence are decided by grep and stat, never by an agent's self-report.
 

@@ -1,8 +1,7 @@
 ---
 name: spec-tasks
-description: Regenerate tasks from updated spec requirements and design
+description: Regenerate tasks from updated spec requirements and design. Use when a spec's requirements or design changed and its tasks need regenerating.
 argument-hint: "[spec-name]"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

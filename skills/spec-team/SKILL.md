@@ -1,8 +1,7 @@
 ---
 name: spec-team
-description: Execute spec with a coordinated agent team (Implementer, Tester, Reviewer, Debugger)
+description: Execute spec with a coordinated agent team (Implementer, Tester, Reviewer, Debugger). Use when the user asks to execute a spec with independent testers and reviewers per task.
 argument-hint: "[spec-name] [--max-iterations N] [--no-parallel]"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

@@ -1,8 +1,7 @@
 ---
 name: spec-loop
-description: Loop spec execution with wave-based batching until all tasks complete
+description: Loop spec execution with wave-based batching until all tasks complete. Use when the user asks to implement, build or run all remaining tasks of a spec.
 argument-hint: "[spec-name] [--dry-run] [--max-iterations N] [--no-parallel]"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

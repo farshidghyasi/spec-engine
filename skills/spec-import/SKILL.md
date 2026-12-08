@@ -1,8 +1,7 @@
 ---
 name: spec-import
-description: Import a markdown document and convert it to spec requirements
+description: Import a markdown document and convert it to spec requirements. Use when the user wants an existing PRD, RFC or design doc turned into a spec.
 argument-hint: "<file-path> [--spec-name <name>]"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

@@ -39,8 +39,9 @@ tests/                       unittest suite for spec-state + check_plugin.py con
 - Agents use model aliases, never dated model IDs, and Sonnet execution agents carry `maxTurns`.
   Agents that are read-only stay read-only; the orchestrating skill persists their output.
 - Agent fan-out goes through the Workflow tool (`workflows/*.js`, plain JS, no filesystem or Date APIs,
-  schema-validated returns). Skills keep an Agent-tool fallback. Skills with side effects set
-  `disable-model-invocation: true`.
+  schema-validated returns). Skills keep an Agent-tool fallback. Outward-facing or sign-off skills
+  (spec-ship, spec-release, spec-accept, spec-retro, spec-security-audit) set `disable-model-invocation: true`;
+  planning/build skills stay model-invocable and rely on the workflow's own human gates.
 - Validate with `claude plugin validate .`. Run `evals/` with
   `claude plugin eval . --scaffold --allow-tools Bash Write --trust-plugin --judge-model sonnet --runs 2`
   (the default Haiku judge is too noisy for these rubrics).

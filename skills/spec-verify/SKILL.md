@@ -1,8 +1,7 @@
 ---
 name: spec-verify
-description: Run post-deployment smoke tests against a live environment
+description: Run post-deployment smoke tests against a live environment. Use when the user asks to smoke-test a deployed spec against a live URL.
 argument-hint: "[spec-name] --url <target-url> [--scope full|quick]"
-disable-model-invocation: true
 allowed-tools:
   - Read
   - Write

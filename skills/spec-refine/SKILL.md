@@ -1,7 +1,6 @@
 ---
 name: spec-refine
-description: Refine requirements or design with change impact analysis
-disable-model-invocation: true
+description: Refine requirements or design with change impact analysis. Use when the user wants to change the requirements or design of an existing spec.
 allowed-tools:
   - Read
   - Write
