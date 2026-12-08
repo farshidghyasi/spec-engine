@@ -105,8 +105,9 @@ class SpecStateTest(unittest.TestCase):
         self.assertEqual(st["tasks"]["T-3"]["wave"], 1)
         self.assertEqual(st["tasks"]["T-1"]["wired"], "n/a")
         self.assertEqual([w["tasks"] for w in st["waves"]], [["T-1"], ["T-2", "T-3"]])
-        self.assertEqual(st["execution"]["budget_cap"], 150000)
+        self.assertEqual(st["execution"]["budget_cap"], 750000)
         self.assertIn("- **Wave**: 1", Path(".claude/specs/demo/tasks.md").read_text())
+        self.assertIn("### T-1: Shared types\n\n- **Status**: pending\n- **Wave**: 0\n- **Wired**: n/a", Path(".claude/specs/demo/tasks.md").read_text())
         self.ss("validate", "demo")
 
     def test_cycle_and_dangling_dependency_are_errors(self):
@@ -364,8 +365,11 @@ class SpecStateTest(unittest.TestCase):
         self.ss("log", "demo", "wave_started", "--wave", "0")
         self.ss("log", "demo", "wave_completed", "--wave", "0")
         self.ss("phase", "demo", "validated")
+        self.ss("set", "demo", "execution.budget_cap", "1000")
+        self.ss("budget-ok", "demo")  # planning tokens do not count against the execution cap
         st = self.state()
         self.assertEqual(st["execution"]["total_tokens"], 2000)
+        self.assertEqual(st["execution"]["exec_tokens"], 800)
         self.assertEqual(st["execution"]["dispatches"][0]["agent"], "spec-planner")
         out = self.ss("timing", "demo").stdout
         self.assertIn("validated", out)
@@ -541,6 +545,7 @@ jobs:
         env:
           EXTRA: "yes"  # quoted
         run: test "$EXTRA" = yes && test "$CI" = true
+      - run: python -c "import sys; assert sys.version_info >= (3, 9)"
       - run: exit 3
       - run: echo never > never.txt
 """
@@ -556,7 +561,7 @@ jobs:
         self.assertIn("skip 2: Check env (--skip)", self.ss("ci-local", "demo", "--dry-run", "--skip", "^Check").stdout)
         r = self.ss("ci-local", "demo", "--port-map", "5432:5434", ok=False)
         self.assertEqual(Path("ci-url.txt").read_text().strip(), "postgres://ci:ci@localhost:5434/ci")
-        self.assertIn("step 4", r.stdout)
+        self.assertIn("step 5", r.stdout)
         self.assertIn("exit 3", r.stdout)
         self.assertFalse(Path("never.txt").exists())
         self.assertTrue(Path(".claude/specs/demo/evidence/tests/ci-local-ci-test.txt").exists())
@@ -656,6 +661,24 @@ jobs:
         self.assertEqual(Path("sub/out.txt").read_text().strip(), "node-20 pg")
         self.assertIn("skip 2", out)
         self.assertIn("secrets.X", out)
+
+    def test_entry_points_count_as_wired(self):
+        self.ss("init", "demo")
+        tasks = TASKS_MD.replace("- **Files**: src/util.ts", "- **Files**: app/cli.py").replace(
+            "- **Files**: src/types.ts", "- **Files**: app/server.py")
+        Path(".claude/specs/demo/tasks.md").write_text(tasks)
+        self.ss("sync-tasks", "demo")
+        Path("app").mkdir()
+        Path("app/cli.py").write_text("def main():\n    return 0\n\ndef helper():\n    pass\n")
+        Path("app/server.py").write_text("def serve():\n    pass\n\nif __name__ == '__main__':\n    serve()\n")
+        Path("pyproject.toml").write_text('[project.scripts]\ndemo = "app.cli:main"\n')
+        for tid in ("T-1", "T-3"):
+            self.ss("set-task", "demo", tid, "--status", "completed", "--wired", "pending")
+        out = self.ss("verify-wired", "demo", "T-1", "T-3", "--apply").stdout
+        self.assertIn("pyproject.toml (app.cli:main)", out)
+        self.assertIn("app/server.py (__main__ block)", out)
+        st = self.state()
+        self.assertEqual((st["tasks"]["T-1"]["wired"], st["tasks"]["T-3"]["wired"]), ("yes", "yes"))
 
 if __name__ == "__main__":
     unittest.main()

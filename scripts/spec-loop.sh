@@ -67,7 +67,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ "$ALLOW_DIRTY" != "true" && -n "$(git status --porcelain --untracked-files=no)" ]]; then
+# spec bookkeeping (state.json, progress.log) may be dirty between runs; crash rollback restores state.json
+if [[ "$ALLOW_DIRTY" != "true" && -n "$(git status --porcelain --untracked-files=no -- . ':(exclude).claude/specs')" ]]; then
   echo "Error: working tree has uncommitted changes. Commit or stash them, or pass --allow-dirty." >&2
   echo "       (crash recovery resets to the pre-iteration commit; uncommitted work would be lost)" >&2
   exit 1
@@ -81,12 +82,15 @@ if [[ "$($SS get "$SPEC_NAME" quality_gates.baseline_errors)" == "{}" ]]; then
 fi
 $SS exec-start "$SPEC_NAME"
 
-CLAUDE_FLAGS=(-p --output-format json)
+# load the plugin this script belongs to, so skills, agents and this loop are the same version
+CLAUDE_FLAGS=(-p --output-format json --plugin-dir "$(cd "$SCRIPT_DIR/.." && pwd)")
 [[ "$SKIP_PERMISSIONS" == "true" ]] && CLAUDE_FLAGS+=(--dangerously-skip-permissions)
 if [[ "$TEAM" == "true" ]]; then
-  PROMPT="Run /spec-team for spec '$SPEC_NAME'. Execute exactly one wave batch, then stop."
+  PROMPT="/spec-engine:spec-team $SPEC_NAME --max-iterations 1"
 else
-  PROMPT="Run /spec-exec for spec '$SPEC_NAME'."
+  # the prompt must be the slash command itself: the skill has disable-model-invocation,
+  # so a prose request ("Run /spec-exec") can be refused by the model
+  PROMPT="/spec-engine:spec-exec $SPEC_NAME"
 fi
 
 echo "=== spec-loop: $SPEC_NAME (max $MAX_ITERATIONS iterations, team=$TEAM) ==="
@@ -109,15 +113,24 @@ for ((i = 1; i <= MAX_ITERATIONS; i++)); do
   set -e
   ELAPSED=$((SECONDS - T0))
 
-  # surface the assistant's final text and account real token usage
-  TOKENS="$(python3 - "$OUT" <<'PY'
+  mkdir -p "$SPEC_DIR/run" && cp "$OUT" "$SPEC_DIR/run/iteration-$i.json" 2>/dev/null || true
+  # surface the assistant's final text and account real usage across the session and its subagents:
+  # new tokens (input + output + cache writes) count against the budget; cache reads and cost are recorded
+  read -r TOKENS CACHE_READ COST <<<"$(python3 - "$OUT" <<'PY'
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
 except Exception:
-    print(0); sys.exit()
-u = d.get("usage") or {}
-print(int(u.get("input_tokens", 0)) + int(u.get("output_tokens", 0)) + int(u.get("cache_read_input_tokens", 0)) + int(u.get("cache_creation_input_tokens", 0)))
+    print(0, 0, 0); sys.exit()
+mu = d.get("modelUsage") or {}
+if mu:
+    new = sum(int(m.get("inputTokens", 0)) + int(m.get("outputTokens", 0)) + int(m.get("cacheCreationInputTokens", 0)) for m in mu.values())
+    cache = sum(int(m.get("cacheReadInputTokens", 0)) for m in mu.values())
+else:
+    u = d.get("usage") or {}
+    new = int(u.get("input_tokens", 0)) + int(u.get("output_tokens", 0)) + int(u.get("cache_creation_input_tokens", 0))
+    cache = int(u.get("cache_read_input_tokens", 0))
+print(new, cache, d.get("total_cost_usd") or 0)
 r = d.get("result")
 if r:
     print("\n--- assistant ---\n" + str(r)[-4000:] + "\n-----------------", file=sys.stderr)
@@ -125,7 +138,8 @@ if d.get("is_error"):
     print("claude reported is_error=true", file=sys.stderr)
 PY
 )"
-  $SS tokens-add "$SPEC_NAME" "${TOKENS:-0}" --iteration --phase execute --agent "claude -p" --seconds "$ELAPSED" >/dev/null
+  $SS tokens-add "$SPEC_NAME" "${TOKENS:-0}" --iteration --phase execute --agent "claude -p" --seconds "$ELAPSED" \
+    --cache-read "${CACHE_READ:-0}" --cost-usd "${COST:-0}" >/dev/null
 
   if [[ $RC -ne 0 ]]; then
     CRASHES=$((CRASHES + 1))

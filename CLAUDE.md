@@ -98,8 +98,9 @@ spec-tester, spec-debugger, spec-documenter, spec-validator.
 - **Hooks**: the Stop hook blocks ending a session while a batch has unfinished tasks (`exec-end` lifts it
   and keeps the wave open for resume); the PreToolUse hook denies `git commit` with unstaged state.json and auto-allows spec-state calls; SessionStart
   injects the dashboard when specs exist.
-- **Budget**: `budget_cap` (tasks x 50000 by default) is enforced by `scripts/spec-loop.sh` using real
-  usage from `claude -p --output-format json`. In-session loops only log it.
+- **Budget**: `budget_cap` (tasks x 250000 new tokens by default: input + output + cache writes of the
+  session and its subagents; cache reads and USD cost are recorded, not budgeted) is enforced by
+  `scripts/spec-loop.sh` from `claude -p --output-format json` `modelUsage`. Planning tokens do not count. In-session loops only log it.
 - **Lessons**: `/spec-retro` appends to `.claude/specs/lessons.json`; `/spec`, `/spec-brainstorm` and
   `/spec-validate` read it.
 

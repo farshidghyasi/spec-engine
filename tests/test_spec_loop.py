@@ -55,7 +55,7 @@ if [ -n "$tid" ]; then
   $SS set-task demo "$tid" --status completed >/dev/null
   git add "$f" .claude/specs >/dev/null 2>&1; git -c user.email=t@t -c user.name=t commit -qm "feat: $tid"
 fi
-echo '{{"type":"result","result":"did '"$tid"'","usage":{{"input_tokens":100,"output_tokens":50}},"is_error":false}}'
+echo '{{"type":"result","result":"did '"$tid"'","usage":{{"input_tokens":100,"output_tokens":50}},"modelUsage":{{"opus":{{"inputTokens":100,"outputTokens":50,"cacheCreationInputTokens":30,"cacheReadInputTokens":9000}},"sonnet":{{"inputTokens":10,"outputTokens":10,"cacheCreationInputTokens":0,"cacheReadInputTokens":1000}}}},"total_cost_usd":0.25,"is_error":false}}'
 """
 
 FAKE_CLAUDE_CRASH = """#!/usr/bin/env bash
@@ -104,7 +104,11 @@ class SpecLoopTest(unittest.TestCase):
         self.assertIn("All tasks complete", r.stdout)
         st = self.state()
         self.assertEqual(st["execution"]["iteration"], 2)
-        self.assertEqual(st["execution"]["total_tokens"], 300)
+        self.assertEqual(st["execution"]["total_tokens"], 400)  # new tokens of session + subagents; cache reads excluded
+        self.assertEqual(st["execution"]["exec_tokens"], 400)
+        self.assertEqual(st["execution"]["total_cost_usd"], 0.5)
+        self.assertEqual(st["execution"]["dispatches"][0]["cache_read"], 10000)
+        self.assertTrue(Path(".claude/specs/demo/run/iteration-1.json").exists())
         self.assertFalse(Path(".claude/specs/demo/.executing").exists())
         self.assertFalse(Path(".claude/specs/demo/.lock").exists())
         self.assertIn("execution_ended", [e["event"] for e in st["audit_log"]])
@@ -123,6 +127,25 @@ class SpecLoopTest(unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(), head)
         self.assertFalse(Path("junk.txt").exists())
         self.assertEqual([e["event"] for e in self.state()["audit_log"]].count("iteration_failed"), 2)
+
+    def test_resumes_with_dirty_spec_bookkeeping(self):
+        self.fake_claude(FAKE_CLAUDE_OK)
+        subprocess.run(["python3", str(CLI), "log", "demo", "something"], check=True)  # state.json now dirty
+        r = self.run_loop("--max-iterations", "1")
+        self.assertNotIn("uncommitted changes", r.stderr)
+        self.assertEqual(self.state()["tasks"]["T-1"]["status"], "completed")
+
+    def hook(self, command):
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+        return subprocess.run(["bash", str(PLUGIN / "scripts/hooks/commit-gate.sh")], input=payload,
+                              capture_output=True, text=True).stdout
+
+    def test_commit_gate_allows_implementer_commits_during_open_wave(self):
+        subprocess.run(["python3", str(CLI), "exec-start", "demo"], check=True, capture_output=True)  # dirties state.json
+        self.assertIn('"deny"', self.hook("git commit -m x"))
+        subprocess.run(["python3", str(CLI), "wave-start", "demo"], check=True, capture_output=True)
+        self.assertEqual(self.hook("git commit -m 'feat: T-1'"), "")
+        self.assertIn('"allow"', self.hook(f"python3 {CLI} status demo"))
 
     def test_budget_cap_stops_loop(self):
         self.fake_claude(FAKE_CLAUDE_OK)

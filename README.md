@@ -197,9 +197,16 @@ scripts/spec-exec.sh                      # one iteration; spec auto-detected wh
 ```
 
 Each iteration is a fresh `claude -p` session running one wave, so context never bloats and a crash
-loses at most one wave. The script records real token usage from the JSON result, enforces
-`budget_cap`, rolls back to the pre-iteration commit on a non-zero exit, stops after two crashes or two
-iterations without progress, and refuses to start on a dirty tree (so rollback cannot lose your work).
+loses at most one wave. It loads the plugin from its own directory (`--plugin-dir`) and sends the
+slash command itself (`/spec-engine:spec-exec <name>`). From each session's JSON (`modelUsage`, so
+subagents count) it records new tokens (input + output + cache writes) against `budget_cap`
+(default tasks x 250000; planning does not count) and logs cache reads and USD cost for `timing`.
+It rolls back to the pre-iteration commit on a non-zero exit (and `wave-rollback`s an open wave),
+stops after two crashes or two iterations without progress, and refuses to start with uncommitted
+changes outside `.claude/specs/` (so rollback cannot lose your work).
+
+Measured on a 5-story, 3-task spec (stdlib Python CLI, money logic, all stories high risk): planning
+11 min / $3.41, validation 2 min / $0.85, three waves 13 min / about $4.7, ship 1 min / $0.94.
 Runs in a `spec/<name>` worktree by default (`--no-worktree` to opt out) and prints a `gh pr create`
 suggestion on completion. Permission prompts are skipped by default (`--no-skip-permissions` to re-enable).
 

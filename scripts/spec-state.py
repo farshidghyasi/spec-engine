@@ -19,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -401,11 +402,14 @@ def cmd_sync_tasks(a) -> None:
     for tid, w in waves.items():
         if tasks[tid]["fields"].get("wave", "").strip() != str(w):
             rewrite_task_field(name, tid, "Wave", str(w))
+        if "wired" in tasks[tid]["fields"] and tasks[tid]["fields"]["wired"].strip().lower() != new_tasks[tid]["wired"]:
+            rewrite_task_field(name, tid, "Wired", new_tasks[tid]["wired"])
     # referenced codebase files (existing files only) for drift detection
     referenced = sorted({f for t in new_tasks.values() for f in t["files"] if Path(f).exists()})
     state.setdefault("reproducibility", {})["referenced_codebase_files"] = referenced
     if state.get("execution", {}).get("budget_cap") is None:
-        state.setdefault("execution", {})["budget_cap"] = len(new_tasks) * 50000
+        # ponytail: measured ~150-250k new tokens (incl. cache writes) per task in a fresh headless wave session
+        state.setdefault("execution", {})["budget_cap"] = len(new_tasks) * 250000
     append_log(state, "tasks_synced", details=f"{len(new_tasks)} tasks, {max_wave + 1} waves")
     save_state(name, state)
     overlaps = same_wave_overlaps(new_tasks)
@@ -632,6 +636,35 @@ def extract_exports(path: Path) -> list[str]:
     return sorted({n for n in names if n and not n.startswith("_")})
 
 
+ENTRY_CONFIGS = ("pyproject.toml", "setup.cfg", "setup.py", "package.json", "Cargo.toml", "Procfile")
+
+
+def entry_point_hits(path: Path, names: list[str]) -> dict[str, list[str]]:
+    """Names used as program entry points: `module:name` in packaging config, the defining file's own
+    `if __name__ == "__main__":` block, or a package.json bin/main/exports pointing at the file."""
+    hits: dict[str, list[str]] = {}
+    mod = ".".join(path.with_suffix("").parts)
+    for cfg in ENTRY_CONFIGS:
+        p = Path(cfg)
+        if not p.is_file():
+            continue
+        text = p.read_text(errors="ignore")
+        for nm in names:
+            if re.search(rf"{re.escape(mod)}\s*:\s*{re.escape(nm)}\b", text):
+                hits.setdefault(nm, []).append(f"{cfg} ({mod}:{nm})")
+        if cfg == "package.json" and re.search(rf"[\"']\.?/?{re.escape(str(path))}[\"']", text):
+            for nm in names:
+                hits.setdefault(nm, []).append(f"{cfg} (entry file {path})")
+    if path.suffix == ".py" and path.is_file():
+        src = path.read_text(errors="ignore")
+        m = re.search(r"^if __name__ == ['\"]__main__['\"]:\s*\n((?:[ \t]+.*\n?)+)", src, re.M)
+        if m:
+            for nm in names:
+                if re.search(rf"\b{re.escape(nm)}\s*\(", m.group(1)):
+                    hits.setdefault(nm, []).append(f"{path} (__main__ block)")
+    return hits
+
+
 def is_test_path(p: Path) -> bool:
     s = str(p)
     return bool(re.search(r"(^|/)(tests?|__tests__|spec)(/|$)|\.(test|spec)\.[a-z]+$|_test\.(py|go)$|^test_.*\.py$", s))
@@ -680,6 +713,8 @@ def cmd_verify_wired(a) -> None:
         # ponytail: usage anywhere outside the defining file (and tests) counts, including the
         # task's own "Wire into" file; reachability from the app entry point is the reviewer's job.
         for f, names in exports.items():
+            for nm, where in entry_point_hits(Path(f), names).items():
+                hits.setdefault(nm, []).extend(where)
             defining = Path(f).resolve()
             for nm in names:
                 rx = re.compile(r"\b" + re.escape(nm) + r"\b")
@@ -943,12 +978,17 @@ def cmd_tokens_add(a) -> None:
     state = load_state(name)
     ex = state.setdefault("execution", {})
     ex["total_tokens"] = int(ex.get("total_tokens") or 0) + a.n
+    if a.phase in (None, "execute", "review", "verify", "debug"):
+        # the budget cap is for execution; planning, validation and shipping are reported by `timing`
+        ex["exec_tokens"] = int(ex.get("exec_tokens") or 0) + a.n
     ex["iteration"] = int(ex.get("iteration") or 0) + (1 if a.iteration else 0)
+    if a.cost_usd:
+        ex["total_cost_usd"] = round(float(ex.get("total_cost_usd") or 0) + a.cost_usd, 4)
     ex["last_iteration_at"] = now()
     ex.setdefault("started_at", ex["last_iteration_at"])
     if a.phase or a.agent:
         rec = {"at": now(), "phase": a.phase, "agent": a.agent, "model": a.model, "wave": a.wave,
-               "tokens": a.n, "seconds": a.seconds}
+               "tokens": a.n, "seconds": a.seconds, "cache_read": a.cache_read, "cost_usd": a.cost_usd}
         ex.setdefault("dispatches", []).append({k: v for k, v in rec.items() if v is not None})
     save_state(name, state)
     print(f"total_tokens={ex['total_tokens']}")
@@ -957,7 +997,9 @@ def cmd_tokens_add(a) -> None:
 def cmd_budget_ok(a) -> None:
     state = load_state(resolve_spec(a.spec))
     cap = get_path(state, "execution.budget_cap")
-    used = int(get_path(state, "execution.total_tokens") or 0)
+    ex = state.get("execution") or {}
+    # older states have no exec_tokens; their total_tokens was execution-only
+    used = int(ex["exec_tokens"] if "exec_tokens" in ex else ex.get("total_tokens") or 0)
     if cap and used >= int(cap):
         print(f"budget exceeded: {used} >= {cap}")
         sys.exit(1)
@@ -1258,7 +1300,8 @@ def cmd_wave_commit(a) -> None:
     save_state(name, state)
     nxt = compute_batch(name, load_state(name), False)  # advances current_wave; must land in this commit
     # run/ holds per-wave scratch (args duplicate the spec text); keep it out of history
-    git_run("add", "-A", "--", ".", f":(exclude){spec_dir(name)}/run")
+    git_run("add", "-A", "--", ".", f":(exclude){spec_dir(name)}/run", f":(exclude){spec_dir(name)}/.executing",
+            f":(exclude){spec_dir(name)}/.lock")
     msg = f"spec({name}): wave {w} — {', '.join(done) or 'no tasks completed'}" + (f" (failed: {', '.join(bad)})" if bad else "")
     c = git_run("commit", "-q", "-m", msg)
     if c.returncode != 0 and "nothing to commit" not in c.stdout + c.stderr:
@@ -1328,17 +1371,20 @@ def cmd_timing(a) -> None:
         elif e.get("event") in ("wave_completed", "wave_rolled_back") and e.get("wave") in starts:
             print(f"  wave {e['wave']:<3} {fmt((ts(e['timestamp']) - ts(starts.pop(e['wave']))).total_seconds()):>8}  {e['event']}")
     ds = get_path(state, "execution.dispatches") or []
-    print(f"\nAgent dispatches: {len(ds)}   total tokens: {get_path(state, 'execution.total_tokens') or 0}")
+    ex = state.get("execution") or {}
+    print(f"\nAgent dispatches: {len(ds)}   new tokens: {ex.get('total_tokens') or 0} "
+          f"(execution {ex.get('exec_tokens', ex.get('total_tokens') or 0)}, cap {ex.get('budget_cap') or 'none'})"
+          + (f"   cost: ${ex['total_cost_usd']:.2f}" if ex.get("total_cost_usd") else ""))
     for key in ("phase", "agent"):
         agg: dict = {}
         for d in ds:
             k = d.get(key) or "-"
-            n, tok, sec = agg.get(k, (0, 0, 0.0))
-            agg[k] = (n + 1, tok + d.get("tokens", 0), sec + (d.get("seconds") or 0))
+            n, tok, sec, usd = agg.get(k, (0, 0, 0.0, 0.0))
+            agg[k] = (n + 1, tok + d.get("tokens", 0), sec + (d.get("seconds") or 0), usd + (d.get("cost_usd") or 0))
         if agg:
             print(f"\n  by {key}:")
-            for k, (n, tok, sec) in sorted(agg.items(), key=lambda kv: -kv[1][2]):
-                print(f"    {k:<22} n={n:<4} tokens={tok:<10} time={fmt(sec)}")
+            for k, (n, tok, sec, usd) in sorted(agg.items(), key=lambda kv: -kv[1][2]):
+                print(f"    {k:<22} n={n:<4} tokens={tok:<10} time={fmt(sec)}" + (f"  ${usd:.2f}" if usd else ""))
     slow = sorted(ds, key=lambda d: -(d.get("seconds") or 0))[:5]
     if slow:
         print("\n  slowest:")
@@ -2097,6 +2143,13 @@ def cmd_ci_local(a) -> None:
     evid = spec_dir(name) / "evidence" / "tests"
     evid.mkdir(parents=True, exist_ok=True)
     port_map = dict(pm.split(":", 1) for pm in a.port_map or [])
+    shim_path = ""
+    if not shutil.which("python"):
+        # actions/setup-python puts `python` on PATH; locally there may be only python3
+        shim = Path(tempfile.mkdtemp(prefix="ci-local-"))
+        (shim / "python").symlink_to(sys.executable)
+        shim_path = str(shim)
+        print(f"note: no `python` on PATH; using {sys.executable} for it")
     failed, ran = [], 0
     for wf in wfs:
         doc = parse_yaml(wf.read_text()) or {}
@@ -2144,7 +2197,8 @@ def cmd_ci_local(a) -> None:
                 print(f"[{job_id}] run {i}: {label}")
                 ran += 1
                 r = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd], capture_output=True, text=True,
-                                   env={**os.environ, "CI": "true", "GITHUB_ACTIONS": "true", **senv},
+                                   env={**os.environ, "CI": "true", "GITHUB_ACTIONS": "true", **senv,
+                                        "PATH": (shim_path + os.pathsep if shim_path else "") + os.environ.get("PATH", "")},
                                    cwd=step.get("working-directory") or (job.get("defaults") or {}).get("run", {}).get("working-directory") or None,
                                    timeout=a.timeout)
                 log.append(f"$ {cmd}\nexit={r.returncode}\n{(r.stdout + r.stderr)[-20000:]}")
@@ -2264,7 +2318,9 @@ def cmd_status(a) -> None:
         c = sum(1 for tid in ids if tasks.get(tid, {}).get("status") == "completed")
         print(f"  Wave {w['wave']}: {c}/{len(ids)}  {' '.join(ids)}")
     ex = state.get("execution", {})
-    print(f"\nTokens: {ex.get('total_tokens', 0)} / cap {ex.get('budget_cap') or 'none'}   Iterations: {ex.get('iteration', 0)}")
+    print(f"\nExecution tokens: {ex.get('exec_tokens', ex.get('total_tokens', 0))} / cap {ex.get('budget_cap') or 'none'}"
+          f"   all phases: {ex.get('total_tokens', 0)}" + (f" (${ex['total_cost_usd']:.2f})" if ex.get("total_cost_usd") else "")
+          + f"   Iterations: {ex.get('iteration', 0)}")
     gates = gates_from_init(name)
     print("Gates: " + (", ".join(f"{n} ({c})" for n, c in gates) if gates else "not configured (edit init.sh)"))
     sec = state.get("security") or {}
@@ -2318,7 +2374,7 @@ def main(argv: list[str] | None = None) -> None:
     p = add("detect-gates", cmd_detect_gates, help="auto-detect gates and write to init.sh"); p.add_argument("--force", action="store_true")
     p = add("run-gates", cmd_run_gates, help="run gates in diff mode, persist evidence"); p.add_argument("--wave", type=int); p.add_argument("--baseline", action="store_true"); p.add_argument("--only", nargs="*"); p.add_argument("--integration", action="store_true"); p.add_argument("--changed", nargs="*"); p.add_argument("--timeout", type=int, default=900)
     p = add("hook", cmd_hook, help="run hook_on_<event> from init.sh (30s timeout)"); p.add_argument("event", choices=["wave_start", "task_complete", "spec_complete"]); p.add_argument("args", nargs="*")
-    p = add("tokens-add", cmd_tokens_add, help="add tokens to execution.total_tokens"); p.add_argument("n", type=int); p.add_argument("--iteration", action="store_true"); p.add_argument("--phase", help="record a dispatch: plan|threat-model|tasks|validate|execute|review|docs|..."); p.add_argument("--agent"); p.add_argument("--model"); p.add_argument("--wave", type=int); p.add_argument("--seconds", type=float)
+    p = add("tokens-add", cmd_tokens_add, help="add tokens to execution.total_tokens"); p.add_argument("n", type=int); p.add_argument("--iteration", action="store_true"); p.add_argument("--phase", help="record a dispatch: plan|threat-model|tasks|validate|execute|review|docs|..."); p.add_argument("--agent"); p.add_argument("--model"); p.add_argument("--wave", type=int); p.add_argument("--seconds", type=float); p.add_argument("--cache-read", type=int, help="cache-read tokens (recorded, not budgeted)"); p.add_argument("--cost-usd", type=float)
     add("budget-ok", cmd_budget_ok, help="exit 1 if total_tokens >= budget_cap")
     add("open-batch", cmd_open_batch, help="exit 1 if current_batch has unfinished tasks")
     add("exec-start", cmd_exec_start, help="mark spec as executing (enables hook gates)")
