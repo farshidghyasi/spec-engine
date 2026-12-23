@@ -2203,7 +2203,19 @@ LINT_RULES = [
     ("partial-fake-clock", re.compile(r"useFakeTimers\s*\(\s*\{[^)]*toFake", re.S),
      "partly fake clock (toFake); fake all timers or none"),
 ]
-DB_READ_RE = re.compile(r"\b(findFirst|findUnique|findMany|selectFrom|\.select\(|\.query\.\w+\.find|SELECT\s)", re.I)
+DB_MODULE_RE = re.compile(r"^(pg|postgres|mysql2?|better-sqlite3|sqlite3|mongodb|mongoose|knex|kysely|typeorm|sequelize|drizzle-orm|@prisma/client|"
+                          r"@neondatabase/serverless|@vercel/postgres|@supabase/supabase-js)(/|$)"
+                          r"|(^|/)(db|database|prisma|drizzle|knex)(/|\.|$)")  # a driver/ORM, or the project's own db module
+PY_DB_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+(?:[\w.]*\.)?(psycopg2?|asyncpg|sqlalchemy|sqlite3|pymysql|MySQLdb|pymongo|peewee|db|database)\b"
+                             r"|^\s*from\s+django\.db\b", re.M)
+# ponytail: a token regex, not a parser; a quote inside a regex literal can hide code up to the end of that line
+STRING = {"js": r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`""",
+          "py": r"""\"{3}.*?\"{3}|'{3}.*?'{3}|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*\""""}
+COMMENT = {"js": r"//[^\n]*|/\*.*?\*/", "py": r"#[^\n]*"}
+DB_READ_RE = re.compile(r"\b(findFirst|findUnique|findMany|selectFrom)\b|\.select\(|\.selectDistinct\(|\.query\.\w+\.find")
+# raw SQL counts only where it is handed to the database: sql`...`, $queryRaw`...`, .query("..."), .execute("""...""")
+RAW_SQL_RE = re.compile(r"(?:\bsql\b|\$queryRaw(?:Unsafe)?|\.(?:query|execute|raw|unsafe|prepare|fetch|fetchrow|fetchval|scalars?))"
+                        r"\s*(?:<[^`(]*>)?\s*\(?\s*(?:(?:sql|text)\s*\(?\s*)?[rf]?[\"'`]+\s*(?:select|with)\s", re.I)
 DB_WRITE_RE = re.compile(r"\b(insert|create|createMany|upsert|seed|INSERT\s|factory|fixture)", re.I)
 
 
@@ -2242,6 +2254,20 @@ def server_import_chain(start: Path, depth: int = 6) -> list[str] | None:
     return None
 
 
+def reads_database(p: Path, text: str) -> bool:
+    """The file imports a database client and reads through it, in code (not in labels, comments or test names)."""
+    kind = "py" if p.suffix == ".py" else "js"
+    tokens = re.compile(f"(?P<c>{COMMENT[kind]})|(?P<s>{STRING[kind]})", re.S)
+    live = tokens.sub(lambda m: " " if m.group("c") else m.group(0), text)  # comments removed
+    code = tokens.sub(lambda m: " " if m.group("c") else '""', text)          # and string contents too
+    if kind == "py":
+        imports = bool(PY_DB_IMPORT_RE.search(live))
+    else:
+        specs = [m.group(1) for m in IMPORT_RE.finditer(live) if not re.match(r"(import|export)\s+type\b", m.group(0))]
+        imports = any(DB_MODULE_RE.search(s) for s in specs)
+    return imports and bool(DB_READ_RE.search(code) or RAW_SQL_RE.search(live))
+
+
 def lint_files(files: list[str]) -> list[str]:
     out = []
     for f in files:
@@ -2258,7 +2284,7 @@ def lint_files(files: list[str]) -> list[str]:
                 out.append(f"{f}: {LINT_RULES[3][0]}: {LINT_RULES[3][2]}")
             if re.search(r"useFakeTimers", text) and re.search(r"new Promise\([^)]*setTimeout", text):
                 out.append(f"{f}: real-wait-under-fake-timers: awaits a real setTimeout while timers are faked")
-            if DB_READ_RE.search(text) and not DB_WRITE_RE.search(text):
+            if reads_database(p, text) and not DB_WRITE_RE.search(text):
                 out.append(f"{f}: depends-on-existing-rows: reads the database but never creates its own rows")
         elif CLIENT_MARK_RE.search(text):
             chain = server_import_chain(p)
