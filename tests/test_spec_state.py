@@ -944,5 +944,40 @@ jobs:
         st = self.state()
         self.assertEqual((st["tasks"]["T-1"]["wired"], st["tasks"]["T-3"]["wired"]), ("yes", "yes"))
 
+    # ------------------------------------------------------------ framework entry files
+
+    def wired_for(self, files, **contents):
+        """verify-wired for T-3 owning `files` (created with one export each); returns (wired, output)."""
+        Path(".claude/specs/demo/tasks.md").write_text(TASKS_MD.replace("- **Files**: src/util.ts", "- **Files**: " + ", ".join(files)))
+        self.ss("sync-tasks", "demo")
+        for i, f in enumerate(files):
+            Path(f).parent.mkdir(parents=True, exist_ok=True)
+            Path(f).write_text(contents.get(f"f{i}", f"export function Thing{i}() {{}}\n"))
+        self.ss("set-task", "demo", "T-3", "--status", "completed", "--wired", "pending")
+        out = self.ss("verify-wired", "demo", "T-3", "--apply", ok=False).stdout
+        return self.state()["tasks"]["T-3"]["wired"], out
+
+    def test_next_route_files_count_as_wired(self):
+        self.ss("init", "demo")
+        Path("package.json").write_text('{"dependencies": {"next": "15.0.0"}}')
+        for f in ("src/app/(shop)/orders/[id]/page.tsx", "app/layout.tsx", "src/app/api/orders/route.ts", "src/pages/about.tsx", "middleware.ts"):
+            wired, out = self.wired_for([f])
+            self.assertEqual(wired, "yes", f)
+            self.assertIn("framework entry file", out)
+        self.assertEqual(self.wired_for(["app/x/page.tsx"], f0="export default () => null\n")[0], "yes")  # anonymous export
+
+    def test_entry_file_does_not_hide_an_orphan_module(self):
+        self.ss("init", "demo")
+        Path("package.json").write_text('{"dependencies": {"next": "15.0.0"}}')
+        self.assertEqual(self.wired_for(["app/a/page.tsx", "src/orphan.ts"])[0], "pending")
+        self.assertEqual(self.wired_for(["app/a/page.tsx", "src/orphan.ts"], f0="import { Thing1 } from '@/orphan'\n")[0], "yes")
+
+    def test_entry_patterns_need_next_or_configuration(self):
+        self.ss("init", "demo")
+        self.assertEqual(self.wired_for(["src/pages/about.tsx"])[0], "pending")  # no Next.js here: pages are imported by a router
+        self.ss("set", "demo", "parallel.entry_patterns", '["^src/pages/.*\\\\.tsx$"]')
+        self.assertEqual(self.wired_for(["src/pages/about.tsx"])[0], "yes")
+
+
 if __name__ == "__main__":
     unittest.main()
