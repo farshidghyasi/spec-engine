@@ -68,8 +68,10 @@ cleanup() {
 trap cleanup EXIT
 
 # spec bookkeeping (state.json, progress.log) may be dirty between runs; crash rollback restores state.json
-if [[ "$ALLOW_DIRTY" != "true" && -n "$(git status --porcelain --untracked-files=no -- . ':(exclude).claude/specs')" ]]; then
+# code of a failed task that is waiting for its retry does not count (check-clean knows it)
+if [[ "$ALLOW_DIRTY" != "true" ]] && ! DIRTY="$($SS check-clean "$SPEC_NAME" --tracked)"; then
   echo "Error: working tree has uncommitted changes. Commit or stash them, or pass --allow-dirty." >&2
+  echo "$DIRTY" >&2
   echo "       (crash recovery resets to the pre-iteration commit; uncommitted work would be lost)" >&2
   exit 1
 fi
