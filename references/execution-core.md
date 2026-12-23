@@ -76,7 +76,7 @@ Read `${CLAUDE_PLUGIN_ROOT}/workflows/wave.js` and call the **Workflow** tool wi
 file's contents and `args` = the JSON object in `run/wave-N-args.json` (pass it as real JSON, not a
 string). Each task runs through its own pipeline and waits for no other task of its group: `spec-implementer` ->
 `spec-reviewer` (that task's diff, read from `run/wave-N-T-X.diff`, plus the files its siblings change) ->
-on REJECTED one `spec-debugger` and a second look. Low-risk tasks are not reviewed. Groups run in order,
+on REJECTED or any critical, high or medium finding one `spec-debugger` and a second look. Low-risk tasks are not reviewed. Groups run in order,
 because they share files, then `sequential` one at a time. Wait for the completion notification; do not poll.
 
 Tasks of a group work in git worktrees. `$SS set <spec> parallel.isolation '"shared"'` lets them work in the main

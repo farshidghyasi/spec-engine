@@ -10,7 +10,8 @@ Behaviour changes are marked **Changed behaviour**.
 - **Changed behaviour** Up to 8 tasks of a wave run at once in new specs (was 3; the setting is
   `parallel.max_parallel_agents`). The old limit split a wave of 10 independent tasks into four groups that
   waited for each other. Running specs keep their stored value.
-- **Changed behaviour** `wave.js` runs one pipeline per task: implement, review, fix, second look. No task waits for the
+- **Changed behaviour** `wave.js` runs one pipeline per task: implement, review, fix, second look. Medium and
+  higher findings are fixed even when the task is approved. No task waits for the
   slowest one before its review. The wave-level review in `verify.js` now runs only for waves with high-risk
   stories (`taskReviews: true`). `wave-finish` writes the task reviews to `evidence/reviews/wave-N-tasks.md`.
 - **Changed behaviour** Reviewers read the diff and design.md from files; the new `task-diff` command writes the diff.

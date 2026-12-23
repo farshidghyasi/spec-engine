@@ -1,7 +1,7 @@
 export const meta = {
   name: 'spec-wave',
   description: 'Run one spec wave: implement, review and fix each task on its own, all tasks of a group at once',
-  phases: [{ title: 'Implement', detail: 'one implementer per task; groups run in order, tasks in a group run in parallel' }, { title: 'Review', detail: 'one reviewer per task as soon as it is implemented; low risk is skipped' }, { title: 'Fix', detail: 'one debugger per rejected task, then a second look' }],
+  phases: [{ title: 'Implement', detail: 'one implementer per task; groups run in order, tasks in a group run in parallel' }, { title: 'Review', detail: 'one reviewer per task as soon as it is implemented; low risk is skipped' }, { title: 'Fix', detail: 'one debugger per task with findings, then a second look' }],
 }
 
 // args (built by the orchestrator from spec-state):
@@ -148,7 +148,9 @@ async function runTask(id, isParallel) {
   if (r.failed || !args.pre) return r
   if (args.tasks[id].risk === 'low') return { ...r, review: { verdict: 'SKIPPED_LOW_RISK', report: 'low risk: gates, test-lint and wiring only', critical: [], counts: { critical: 0, high: 0, medium: 0 } } }
   const review = await reviewTask(id, r)
-  if (review.verdict !== 'REJECTED') return { ...r, review }
+  // reviewers approve tasks with real but "not blocking" bugs; those are cheapest to fix now
+  const { critical, high, medium } = review.counts
+  if (review.verdict !== 'REJECTED' && !(critical || high || medium)) return { ...r, review }
   const fix = await fixTask(id, r, review, isParallel)
   if (!fix || fix.failed || fix.incomplete) return { ...r, review: { ...review, report: `${review.report}\n\n(the fix did not finish: ${fix ? fix.notes || 'no reason given' : 'no report'})` } }
   const fixed = { ...r, committed: isParallel && shared ? false : fix.committed, files_changed: [...new Set([...(r.files_changed || []), ...(fix.files_changed || [])])] }
