@@ -22,7 +22,7 @@ const agent = async (prompt, opts) => {
   if (stub === 'null') return null
   if (stub && stub.verdict) return { report: 'r', critical: [], counts: { critical: 0, high: 0, medium: 0 }, ...stub }
   if (stub) return { task: opts.label.split(':')[1], failed: true, committed: false, files_changed: [], ...stub }
-  if (opts.label.startsWith('impl:')) return { task: opts.label.slice(5), failed: false, committed: true, files_changed: ['x'] }
+  if (/^(impl|fix):/.test(opts.label)) return { task: opts.label.split(':')[1], failed: false, committed: true, files_changed: ['x'] }
   if (opts.label.startsWith('test:')) return { task: opts.label.slice(5), verdict: 'VERIFIED', evidence: '' }
   return { verdict: 'APPROVED', report: prompt, critical: [], counts: { critical: 0, high: 0, medium: 0 }, rejected_tasks: [] }
 }
@@ -107,6 +107,10 @@ class WorkflowTest(unittest.TestCase):
         a["tasks"]["T-1"]["risk"] = "low"
         out = self.run_wf("wave.js", a, {"review:T-2": ["throw"], "review:T-2:retry": ["null"]})
         self.assertEqual({r["task"]: r["review"]["verdict"] for r in out["result"]}, {"T-1": "SKIPPED_LOW_RISK", "T-2": "NO_REVIEW"})
+
+    def test_a_broken_pipeline_keeps_its_task_in_the_results(self):
+        out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]]), {"review:T-1": [{"verdict": "REJECTED", "critical": None}]})
+        self.assertEqual([(r["task"], r["failed"]) for r in out["result"]], [("T-1", True), ("T-2", False)])
 
     def test_shared_checkout_uses_no_worktrees_and_no_commits(self):
         out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]], isolation="shared"))

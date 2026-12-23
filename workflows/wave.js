@@ -1,14 +1,16 @@
 export const meta = {
   name: 'spec-wave',
-  description: 'Implement one spec wave: a spec-implementer per task, parallel within file-disjoint groups, in isolated worktrees',
-  phases: [{ title: 'Implement', detail: 'one implementer per task; groups run in order, tasks in a group run in parallel' }],
+  description: 'Run one spec wave: implement, review and fix each task on its own, all tasks of a group at once',
+  phases: [{ title: 'Implement', detail: 'one implementer per task; groups run in order, tasks in a group run in parallel' }, { title: 'Review', detail: 'one reviewer per task as soon as it is implemented; low risk is skipped' }, { title: 'Fix', detail: 'one debugger per rejected task, then a second look' }],
 }
 
 // args (built by the orchestrator from spec-state):
 // { spec, wave, groups: [[taskId]], sequential: [taskId],
 //   tasks: { [id]: { block, files: [], wireInto } },   // block = the task's section of tasks.md
 //   summary, manifest, lessons, fullSpec,                // strings; fullSpec may be ""
-//   runDir }                                             // absolute path of the spec's run/ folder
+//   runDir,                                              // absolute path of the spec's run/ folder
+//   root, pre, cli, designPath, isolation }              // main checkout, pre-wave commit, spec-state command, design.md,
+//                                                        // 'worktree' | 'shared'. Without `pre` (args of 3.2.0) tasks are only implemented
 
 const RESULT = {
   type: 'object',
@@ -28,10 +30,29 @@ const RESULT = {
   required: ['task', 'failed', 'committed', 'files_changed'],
 }
 
+const REVIEW = {
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['APPROVED', 'REJECTED'], description: 'REJECTED only for issues that must be fixed before the commit' },
+    report: { type: 'string', description: 'findings with severity, file:line and fix; one line if there are none' },
+    critical: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, file: { type: 'string' }, fix: { type: 'string' } }, required: ['title', 'file', 'fix'] } },
+    counts: { type: 'object', properties: { critical: { type: 'integer' }, high: { type: 'integer' }, medium: { type: 'integer' } }, required: ['critical', 'high', 'medium'] },
+  },
+  required: ['verdict', 'report', 'critical', 'counts'],
+}
+
+const shared = args.isolation === 'shared'
+const ids = [...args.groups.flat(), ...(args.sequential || [])]
+const diffFile = id => `${args.runDir}/wave-${args.wave}-${id}.diff`
+const where = args.root ? `The project's main checkout is ${args.root}. You may start in another folder: check with pwd first and use absolute paths.` : ''
+
 function implPrompt(id, isParallel) {
   const t = args.tasks[id]
   return [
     `# Spec ${args.spec}, wave ${args.wave}: implement ${id}`,
+    where && (isParallel && !shared
+      ? `${where} You work in your own git worktree, not in that checkout; never edit files there.`
+      : `${where} Work in that checkout.`),
     '', '## State summary', args.summary,
     '', '## Your task (the only one you implement)', t.block,
     '', '## File boundaries',
@@ -46,15 +67,16 @@ function implPrompt(id, isParallel) {
     '', '## When done',
     '1. Run the tests you wrote and paste the summary line in tests_run.',
     '2. Grep for the import chain from the app entry point to your code; paste it in wiring_evidence.',
-    `3. Commit in your current checkout: git add ${t.files.join(' ')} && git commit -m "feat: ${id}".`,
+    isParallel && shared ? '3. Do NOT commit, stage, stash or switch branches: other tasks work in the same checkout. Report committed: false; the orchestrator commits.' : `3. Commit in your current checkout: git add ${t.files.join(' ')} && git commit -m "feat: ${id}".`,
     '4. Report branch (`git branch --show-current`) and worktree (`git rev-parse --show-toplevel`).',
+    args.pre ? `5. Save your diff for the reviewer as the very last step: cd ${args.root} && ${args.cli} task-diff ${args.spec} ${id} --checkout "<your worktree path>" --files <files_changed ...>` : '',
     'Do NOT edit .claude/specs/*/state.json or the Status/Wired lines in tasks.md; the orchestrator records them.',
   ].join('\n')
 }
 
 function implOpts(id, isParallel) {
   const o = { label: `impl:${id}`, phase: 'Implement', agentType: 'spec-engine:spec-implementer', schema: RESULT }
-  if (isParallel) o.isolation = 'worktree'
+  if (isParallel && !shared) o.isolation = 'worktree'
   return o
 }
 
@@ -82,11 +104,64 @@ async function implement(id, isParallel) {
   return { ...r, task: id, failed: r.failed || !!r.incomplete }
 }
 
+// The checkout a task's code lives in: its own worktree, or the main one.
+const checkout = r => r.worktree || args.root
+const saveDiff = (id, r) => `cd ${args.root} && ${args.cli} task-diff ${args.spec} ${id} --checkout "${checkout(r)}"` +
+  ((r.files_changed || []).length ? ` --files ${r.files_changed.map(f => `"${f}"`).join(' ')}` : '')
+
+async function reviewTask(id, r, earlier) {
+  const prompt = [
+    `# Spec ${args.spec}, wave ${args.wave}: review task ${id}${earlier ? ' again after a fix' : ''}`,
+    `${where} The code of this task is in ${checkout(r)}; read files there, by absolute path.`,
+    `Depth: ${args.tasks[id].risk === 'high' ? 'DEEP (money, auth, personal data or integrations): read every changed line, trace data flow and authorization.' : 'normal.'}`,
+    '## Task', args.tasks[id].block,
+    `## Diff of this task (a file, Read it): ${diffFile(id)}`,
+    `If it is missing or empty, read the changed files instead: ${(r.files_changed || []).join(', ')}`,
+    `## Design (a file, Read only the sections this task needs): ${args.designPath}`,
+    '## Files the other tasks of this wave change', ids.filter(x => x !== id).map(x => `${x}: ${args.tasks[x].files.join(', ')}`).join('\n') || '(none)',
+    'Look for cross-task mistakes: a signature, name or type that a sibling defines or uses differently. Those files may not be finished; report a mismatch you can see, not missing code.',
+    '## Implementer report', JSON.stringify({ tests_run: r.tests_run, wiring_evidence: r.wiring_evidence, out_of_scope: r.out_of_scope, notes: r.notes }),
+    earlier ? `## Findings of the first review: check that each is fixed and that the fix broke nothing\n${earlier.report}` : '',
+    'Wiring is checked by spec-state after the merge; do not reject for missing wiring evidence. REJECT only for what must be fixed before the commit.',
+  ].join('\n\n')
+  const opts = { label: `review:${id}${earlier ? ':again' : ''}`, phase: 'Review', agentType: 'spec-engine:spec-reviewer', schema: REVIEW }
+  const once = o => agent(prompt, o).catch(e => { log(`${o.label} stopped: ${e.message}`); return null })
+  return await once(opts) || await once({ ...opts, label: `${opts.label}:retry` }) ||
+    { verdict: 'NO_REVIEW', report: 'the reviewer returned nothing twice; this task was NOT reviewed', critical: [], counts: { critical: 0, high: 0, medium: 0 } }
+}
+
+function fixTask(id, r, review, isParallel) {
+  return untilReported([
+    `# Spec ${args.spec}, wave ${args.wave}: fix the review findings of ${id}`,
+    `${where} The code of this task is in ${checkout(r)}. Work only there: absolute paths, and \`git -C ${checkout(r)}\`.`,
+    '## Task', args.tasks[id].block,
+    '## Findings', review.report, review.critical.length ? JSON.stringify(review.critical, null, 2) : '',
+    `Fix these findings and nothing else. You may change: ${[...new Set([...args.tasks[id].files, ...(r.files_changed || [])])].join(', ')}. Run the task's tests. If a finding is wrong, say why in notes.`,
+    isParallel && shared ? 'Do NOT commit, stage, stash or switch branches.' : `Commit there: git -C ${checkout(r)} commit.`,
+    `Then update the diff: ${saveDiff(id, r)}`,
+  ].join('\n\n'), { label: `fix:${id}`, phase: 'Fix', agentType: 'spec-engine:spec-debugger', schema: RESULT })
+}
+
+// implement -> review -> fix -> second look; no task waits for another one
+async function runTask(id, isParallel) {
+  const r = await implement(id, isParallel)
+  if (r.failed || !args.pre) return r
+  if (args.tasks[id].risk === 'low') return { ...r, review: { verdict: 'SKIPPED_LOW_RISK', report: 'low risk: gates, test-lint and wiring only', critical: [], counts: { critical: 0, high: 0, medium: 0 } } }
+  const review = await reviewTask(id, r)
+  if (review.verdict !== 'REJECTED') return { ...r, review }
+  const fix = await fixTask(id, r, review, isParallel)
+  if (!fix || fix.failed || fix.incomplete) return { ...r, review: { ...review, report: `${review.report}\n\n(the fix did not finish: ${fix ? fix.notes || 'no reason given' : 'no report'})` } }
+  const fixed = { ...r, committed: isParallel && shared ? false : fix.committed, files_changed: [...new Set([...(r.files_changed || []), ...(fix.files_changed || [])])] }
+  const again = await reviewTask(id, fixed, review)
+  return { ...fixed, review: { ...again, report: `${again.report}\n\n### First review (fixed since)\n${review.report}` } }
+}
+
 const results = []
 for (const group of args.groups) {
-  // groups conflict on files with each other, so this barrier between groups is required
-  results.push(...await parallel(group.map(id => () => implement(id, group.length > 1))))
+  // groups share files with each other (or exceed the parallel limit), so they run in order
+  const got = await parallel(group.map(id => () => runTask(id, group.length > 1)))
+  results.push(...got.map((r, i) => r || { task: group[i], failed: true, committed: false, files_changed: [], notes: 'the pipeline of this task broke off; look for its worktree with git worktree list' }))
   log(`group done: ${group.join(', ')}`)
 }
-for (const id of args.sequential || []) results.push(await implement(id, false))
+for (const id of args.sequential || []) results.push(await runTask(id, false))
 return results

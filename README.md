@@ -88,7 +88,8 @@ python3 scripts/spec-state.py -h
    edits nobody owns (never reverts them), checks declared files, runs post-merge commands, the gates (lint, typecheck, test,
    secret scan) in diff mode and `verify-wired`. Idempotent: the debugger fixes what it reports (2
    attempts) and it runs again.
-5. One Opus review per wave covering quality, architecture, cross-task consistency and security.
+   Before that, each task was already reviewed on its own right after it was implemented, and fixed if rejected.
+5. One Opus review per wave with high-risk stories, covering quality, architecture, cross-task consistency and security.
    CRITICAL findings dispatch the debugger. In team mode a tester verifies each task first.
 6. `wave-commit`: one commit per wave with state.json in it. Stuck tasks (3 failures) are decomposed
    once, then skipped. Any interruption leaves the wave open; `wave-start` says how to finish it or

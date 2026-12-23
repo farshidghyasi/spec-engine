@@ -1377,12 +1377,35 @@ def cmd_wave_start(a) -> None:
                         "wireInto": parse_tasks_md(name)[tid]["fields"].get("wire into", "")} for tid in ids},
         "summary": summary_text(name, state), "manifest": manifest_text(state),
         "lessons": lessons, "fullSpec": full, "runDir": str(run_dir(name).resolve()),
+        "root": str(Path(".").resolve()), "pre": ex["pre_wave_sha"], "cli": f"python3 {Path(__file__).resolve()}",
+        "designPath": str((d / "design.md").resolve()), "isolation": get_path(state, "parallel.isolation") or "worktree",
     }
     out = run_dir(name) / f"wave-{w}-args.json"
     out.write_text(json.dumps(wargs, indent=2) + "\n")
     print(f"wave {w}: {len(ids)} tasks, groups={b['groups']} sequential={b['sequential']}")
     print(f"workflow args: {out}")
     print(f"save the Workflow result array to: {run_dir(name) / f'wave-{w}-results.json'}")
+
+
+def cmd_task_diff(a) -> None:
+    """Write the change of one task (or, without a task, of the whole wave) since the wave started to
+    run/wave-N[-T-x].diff and print the path. In its own worktree everything counts; in the main checkout only its files."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+    pre = get_path(state, "execution.pre_wave_sha")
+    if not pre:
+        die("no wave in progress")
+    files = None
+    if a.task:
+        if a.task not in state["tasks"]:
+            die(f"unknown task {a.task}")
+        if Path(a.checkout).resolve() == Path(".").resolve():
+            files = sorted(set(state["tasks"][a.task].get("files", [])) | {f.removeprefix(str(Path(".").resolve()) + "/") for f in a.files or []})
+    out = run_dir(name) / f"wave-{current_wave_index(state)}{'-' + a.task if a.task else ''}.diff"
+    out.unlink(missing_ok=True)
+    if not save_patch(out, pre, files, cwd=a.checkout):
+        out.write_text("")
+    print(out.resolve())
 
 
 def cmd_wave_finish(a) -> None:
@@ -1537,6 +1560,12 @@ def cmd_wave_finish(a) -> None:
     for n in notes:
         print(n)
     print(gate_out or "gates: none run")
+    reviews = [(tid, results[tid]["review"]) for tid in ids if isinstance(results.get(tid, {}).get("review"), dict)]
+    if reviews:
+        md = spec_dir(name) / "evidence" / "reviews" / f"wave-{w}-tasks.md"
+        md.parent.mkdir(parents=True, exist_ok=True)
+        md.write_text(f"# Wave {w}: review per task\n\n" + "\n\n".join(f"## {tid}: {rv.get('verdict')}\n\n{rv.get('report', '')}" for tid, rv in reviews) + "\n")
+        print("\nREVIEW: " + ", ".join(f"{tid} {rv.get('verdict')}" for tid, rv in reviews) + f"  ({md})")
     if wiring_out:
         print("\n" + wiring_out)
     loose = [f for f in dirty_files() if not inside(f, wave_paths(state, ids)) and f not in foreign]
@@ -2752,6 +2781,7 @@ def main(argv: list[str] | None = None) -> None:
     add("exec-start", cmd_exec_start, help="mark spec as executing (enables hook gates)")
     add("exec-end", cmd_exec_end, help="clear executing marker")
     p = add("wave-start", cmd_wave_start, help="open the next wave: dirty-tree guard, tasks in_progress, write run/wave-N-args.json"); p.add_argument("--no-parallel", action="store_true"); p.add_argument("--allow-dirty", action="store_true")
+    p = add("task-diff", cmd_task_diff, help="write the diff of a task (or of the wave) to run/ and print the path"); p.add_argument("task", nargs="?"); p.add_argument("--checkout", default=".", help="worktree the task was done in"); p.add_argument("--files", nargs="*", help="files changed besides the declared ones")
     p = add("wave-finish", cmd_wave_finish, help="merge worktrees, post-merge cmds, gates, wiring (idempotent; re-run after fixes)"); p.add_argument("--results", help="Workflow result JSON (default run/wave-N-results.json)"); p.add_argument("--after-debugger", action="store_true", help="a spec-debugger ran since the last wave-finish (counts one of its 2 attempts)"); p.add_argument("--keep-shared", nargs="*", metavar="FILE", help="accept these edits to parallel.shared_files that no task of the wave owns")
     p = add("wave-commit", cmd_wave_commit, help="finalize the open wave and git commit it"); p.add_argument("--include", nargs="*", metavar="FILE", help="also commit these files that no task owns or reported"); p.add_argument("--include-failed", action="store_true", help="commit the code of failed tasks too"); p.add_argument("--fail", nargs="*", help="task ids to mark failed (e.g. reviewer-rejected)"); p.add_argument("--force", action="store_true", help="commit although the last wave-finish did not pass on this tree (logged)")
     p = add("check-clean", cmd_check_clean, help="exit 1 and list uncommitted files that block the next wave"); p.add_argument("--tracked", action="store_true", help="ignore untracked files")

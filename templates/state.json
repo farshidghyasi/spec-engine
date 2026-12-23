@@ -17,6 +17,7 @@
 
   "parallel": {
     "max_parallel_agents": 8,
+    "isolation": "worktree",
     "shared_files": [],
     "generated_files": [],
     "post_merge_commands": []
