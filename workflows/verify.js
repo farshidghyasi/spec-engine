@@ -6,6 +6,7 @@ export const meta = {
 
 // args: { spec, wave, tasks: { [id]: { block, handoff, risk } }, ids: [taskId], diff, wiringEvidence, design, team: boolean,
 //         runDir: absolute path of the spec's run/ folder, root: main checkout,
+//         rules: project rules for every prompt (from the args file, may be missing),
 //         diffPath, designPath: files to read instead of the texts diff and design,
 //         taskReviews: true when wave.js already reviewed each task; then only a wave with high-risk stories is reviewed here }
 // risk (from the story tiers): high -> deep review; normal -> normal review; low -> no tester, no reviewer
@@ -64,6 +65,7 @@ if (args.team && reviewed.length) {
     `# Spec ${args.spec}, wave ${args.wave}: verify ${id}`,
     args.root ? `Work in the checkout ${args.root}; you may start in another folder, so use absolute paths.` : '',
     '## Task', args.tasks[id].block,
+    args.rules ? `## Rules of this project (they win over the task text)\n${args.rules}` : '',
     '## Implementer handoff', args.tasks[id].handoff || '(none)',
     '## Wiring evidence from spec-state', args.wiringEvidence,
     'Follow your Step 0 (independent wiring check) then functional and error-path testing. Return the structured result.',

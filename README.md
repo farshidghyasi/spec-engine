@@ -91,7 +91,7 @@ python3 scripts/spec-state.py -h
    Before that, each task was already reviewed on its own right after it was implemented, and fixed if rejected.
 5. One Opus review per wave with high-risk stories, covering quality, architecture, cross-task consistency and security.
    CRITICAL findings dispatch the debugger. In team mode a tester verifies each task first.
-6. `wave-commit`: one commit per wave with state.json in it. Stuck tasks (3 failures) are decomposed
+6. `wave-commit`: one commit per wave with state.json in it. `wave-close` does 4, 6 and the next `wave-start` in one. Stuck tasks (3 failures) are decomposed
    once, then skipped. Any interruption leaves the wave open; `wave-start` says how to finish it or
    `wave-rollback` it.
 

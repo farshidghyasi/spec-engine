@@ -11,6 +11,7 @@ Each task must have:
 - **Deprecates**: Optional field declaring schema changes (field renames, deletions, type changes)
 - **Dependencies**: List of task IDs this task depends on
 - **Covers**: Which user story/acceptance criteria this implements
+- **Review**: `light` skips the reviewer for this task. Optional, only when the owner asked for it; ignored for high risk
 - **Files**: List of files this task will create or modify (enables parallel execution)
 - **Description**: What to implement
 - **Acceptance Criteria**: Testable conditions including at least one error-path criterion

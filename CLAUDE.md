@@ -85,10 +85,12 @@ spec-tester, spec-debugger, spec-documenter, spec-validator.
 - **Decisions**: `decisions.json` (OD/PD/OQ, status, source, supersedes) is the only place decision text
   lives; spec files cite ids. `decide`, `decisions --check`, `decision-impact`, `gate-sheet`; `validate`
   fails on references to unknown or inactive decisions. The planner emits `DECISIONS_JSON`; the skill imports it.
-- **Wave runner**: `wave-start` -> Workflow -> `wave-finish` (re-run after debugger fixes) -> review ->
-  `wave-commit`; `wave-rollback` undoes an open wave. Wiring results live in `tasks.<id>.wiring`.
+- **Wave runner**: `wave-start` -> Workflow -> `wave-close` (= `wave-finish`, `wave-commit`, next `wave-start`; stops for
+  problems, open reviews and high risk); `wave-rollback` undoes an open wave. Wiring results live in `tasks.<id>.wiring`.
 - **Risk**: `**Risk**: high|normal|low` per story; tasks inherit the max (`tasks.<id>.risk`); threat model,
   testers and reviewer scale with it (`workflows/verify.js`). `quick_mode` = all low.
+- **Tests**: `test_files_cmd` in `init.sh` turns on related tests in groups (`run-tests`, `known-red`); `last_gates` wait for the last wave.
+- **Workspaces**: `workspace <spec>`; registry in `<git common dir>/spec-engine-workspaces.json`.
 - **CI parity**: `test-lint` (in `wave-finish`) and `ci-local` (GitHub Actions only, minimal YAML parser).
 - **Incremental**: per-section fingerprints (`integrity --sections`), per-wave docs, `trace` at completion,
   schema-first rule in `validate`, sub-specs via `init --parent` inheriting decisions.

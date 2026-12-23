@@ -109,7 +109,7 @@ for ((i = 1; i <= MAX_ITERATIONS; i++)); do
 
   T0=$SECONDS
   set +e
-  claude "${CLAUDE_FLAGS[@]}" "$PROMPT" > "$OUT"
+  SPEC_ENGINE_LOOP=1 claude "${CLAUDE_FLAGS[@]}" "$PROMPT" > "$OUT"  # this script counts the tokens, wave-close must not
   RC=$?
   set -e
   ELAPSED=$((SECONDS - T0))

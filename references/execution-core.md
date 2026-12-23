@@ -72,29 +72,45 @@ in the wave add packages, install them all on the main branch first and commit.
 
 ## Step 2: Implement (Workflow)
 
-Read `${CLAUDE_PLUGIN_ROOT}/workflows/wave.js` and call the **Workflow** tool with `script` = that
-file's contents and `args` = the JSON object in `run/wave-N-args.json` (pass it as real JSON, not a
+Call the **Workflow** tool with `scriptPath` = `${CLAUDE_PLUGIN_ROOT}/workflows/wave.js` (no need to read it) and `args` = the JSON object in `run/wave-N-args.json` (pass it as real JSON, not a
 string). Each task runs through its own pipeline and waits for no other task of its group: `spec-implementer` ->
 `spec-reviewer` (that task's diff, read from `run/wave-N-T-X.diff`, plus the files its siblings change) ->
-on REJECTED or any critical, high or medium finding one `spec-debugger` and a second look. Low-risk tasks are not reviewed. Groups run in order,
+on any finding one `spec-debugger`, and a second look unless all findings were LOW. Low-risk tasks, and tasks the owner
+marked `**Review**: light`, are not reviewed. Groups run in order,
 because they share files, then `sequential` one at a time. Wait for the completion notification; do not poll.
 
 Tasks of a group work in git worktrees. `$SS set <spec> parallel.isolation '"shared"'` lets them work in the main
 checkout instead: faster to set up, no merges, but one agent's half-finished file can break another
 agent's test run. Agents do not commit then; `wave-commit` does.
 
-Write the returned array to `run/wave-N-results.json` unchanged. Record each implementer's usage:
-`$SS tokens-add <spec> <tokens> --phase execute --agent spec-implementer --wave N --seconds <s>`.
+The completion notification names the tool's output file. Do not copy the results by hand; pass that file to `wave-close`,
+which also books the tokens.
+
+Every prompt also gets `.claude/specs/rules.md` and `.claude/specs/<spec>/rules.md` (rules of the project and of the
+spec: write them there once, not into each task) and what reviewers found in earlier waves.
 
 Without the Workflow tool, dispatch the same agents with the Agent tool (`isolation: "worktree"` for
 groups of 2+, all in one message) using the prompt text from `wave.js`, and write their structured
 results to the same file.
 
-## Step 3: Merge, gates, wiring
+## Step 3: Close the wave
 
 ```
-$SS wave-finish <spec>
+$SS wave-close <spec> --results <output file of the Workflow tool>
 ```
+
+It stores the results, runs `wave-finish`, and if nothing is open also `wave-commit` and the next `wave-start`. It prints at most
+20 lines; everything is in `run/wave-N-finish.txt`. Exit 0: go on with Step 2 for the new wave. If it stops, it says what is next:
+
+- **exit 1**, a problem: handle it as described below, then `wave-close <spec> [--after-debugger] [--keep-shared ...]`.
+- **exit 2**, a review point: a task is still REJECTED, has a CRITICAL finding or was not reviewed, or the wave has a
+  high-risk task and needs the wave review (Step 4). Settle it, then `wave-close <spec> --reviewed [--fail T-x]`.
+
+Use `--no-start` in single-iteration runs (`/spec-exec`, `/spec-quick`) and `/spec-team`, and when the wave needs docs (Step 4 item 5).
+`T-x says <file> stays red until T-y`: check that it is true, then run the printed `known-red` command.
+`not run` / `not checked` lines are gaps an implementer admits: close them or repeat them in your final report.
+
+What `wave-finish` does and how to handle its problems:
 
 In task order it merges each worktree branch (a conflict aborts that merge and fails only that task,
 which re-runs sequentially next wave), removes merged worktrees, fails tasks with no result, no changes or
@@ -135,14 +151,17 @@ surviving tasks. A declared file counts as delivered when the task deleted it an
 
 ## Step 4: Review and commit
 
+`wave-close` has done all of this when it exits 0, except the docs of item 5. The steps by hand, for a wave that needs more:
+
 The task reviews of step 2 are in `evidence/reviews/wave-N-tasks.md`; `wave-finish` writes that file and prints the
 verdicts. A task that is still REJECTED: debugger once, then `--fail` it. `NO_REVIEW`: nobody reviewed it; review it
 yourself. CRITICAL findings are in `review.critical` of the results file; item 2 applies to them too.
 
+0. Before the wave review of `/spec-team`, run `$SS wave-finish <spec>` instead of `wave-close`.
 1. Only if the wave has a `high` risk task or you run `/spec-team` (otherwise go to item 2):
    read `${CLAUDE_PLUGIN_ROOT}/workflows/verify.js` and call **Workflow** with `args` =
    `{ spec, wave, ids, tasks: { id: { block, handoff, risk } }, diffPath: <output of $SS task-diff <spec>>, taskReviews: true,
-   wiringEvidence: <the wiring section of wave-finish's output>, team: <true in /spec-team>, designPath, root, runDir: <from the args file> }`
+   wiringEvidence: <the wiring section of wave-finish's output>, team: <true in /spec-team>, rules, designPath, root, runDir: <from the args file> }`
    (`block` from the args file, `pre_wave_sha` from `$SS get <spec> execution.pre_wave_sha`).
    Review depth follows each task's story risk: `high` deep, `normal` standard, `low` neither tester
    nor reviewer (a wave of only low-risk tasks skips the review). Team mode runs one `spec-tester` per
@@ -187,6 +206,9 @@ $SS trace <spec> --write                 # requirement -> task -> test -> doc ma
 $SS exec-end <spec>
 ```
 
+If the spec changed screens and a browser tool is available, look at each changed screen at 1440, 820 and 390 px and compare it
+with the drawings, if the spec has any. Save the screenshots in `evidence/screenshots/`. Otherwise say "not checked in a browser" in your report.
+
 Fix doc gaps from the trace with one more incremental documenter pass. Then add the owner sign-off item
 (the owner answers it when they review; `/spec-ship` requires it):
 `$SS decide <spec> add --kind open_question --area other --text "Accept <spec> as built (traceability.md)?" --recommended "accept"`.
@@ -196,6 +218,12 @@ full acceptance run, `/spec-security-audit` for high-risk specs).
 
 If the invocation is single-iteration (`/spec-exec`, `/spec-quick`, or `--max-iterations` reached),
 still run `$SS exec-end <spec>` before stopping and report `$SS status <spec>`.
+
+## Several specs at once
+
+`$SS workspace <spec>` gives a spec its own worktree, branch `spec/<spec>`, database prefix and reserved migration number
+(settings in its `init.sh`); `$SS workspace --list` shows them. Run each spec in its own session inside its workspace.
+Never run two specs in one checkout at the same time.
 
 ## Dry run
 
