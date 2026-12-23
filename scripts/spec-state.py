@@ -1046,11 +1046,63 @@ def git_run(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], capture_output=True, text=True)
 
 
-def dirty_files() -> list[str]:
-    """Uncommitted paths outside .claude/specs/ (tracked changes and untracked files)."""
-    out = git_run("status", "--porcelain", "--untracked-files=all").stdout
-    paths = [line[3:].strip().strip('"') for line in out.splitlines() if line.strip()]
-    return [p for p in paths if not p.startswith(".claude/specs/")]
+NOT_CODE = (".claude/specs/", ".claude/worktrees/")  # bookkeeping and agent checkouts, never wave work
+
+
+def dirty_files(cwd: str = ".") -> list[str]:
+    """Uncommitted paths (tracked changes and untracked files), bookkeeping excluded."""
+    out = git_run("-C", cwd, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all").stdout
+    return [e[3:] for e in out.split("\0") if e and not e[3:].startswith(NOT_CODE)]
+
+
+def changed_since(base: str | None) -> list[str]:
+    """Paths that differ between `base` and the working tree, committed or not."""
+    out = git_run("diff", "--name-only", "--no-renames", "-z", base).stdout if base else ""
+    return sorted({p for p in out.split("\0") if p and not p.startswith(NOT_CODE)} | set(dirty_files()))
+
+
+def snapshot_tree(cwd: str = ".") -> str:
+    """Tree id of the working tree as it is now (untracked files included), built in a throwaway index
+    so the user's index is not touched."""
+    real = Path(cwd) / git_run("-C", cwd, "rev-parse", "--git-path", "index").stdout.strip()
+    with tempfile.TemporaryDirectory() as td:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(td) / "index")}
+        if real.is_file():
+            shutil.copy2(real, env["GIT_INDEX_FILE"])  # keeps git's stat cache: only changed files are hashed
+
+        def run(*args: str) -> str:
+            r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=env)
+            if r.returncode != 0:
+                die(f"cannot snapshot the working tree: git {args[0]}: {r.stderr.strip()}")
+            return r.stdout.strip()
+
+        dirs = [d.rstrip("/") for d in NOT_CODE]
+        run("add", "-A", "--", ".", *[f":(exclude){d}" for d in dirs])
+        run("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *dirs)
+        return run("write-tree")
+
+
+def save_patch(path: Path, base: str, files: list[str] | None = None, cwd: str = ".") -> bool:
+    """Write everything that differs from `base` (optionally only `files`) to `path` as a binary-safe
+    patch for `git apply`. An existing patch with other content is kept under a numbered name."""
+    paths = [f":(top,literal){f}" for f in files] if files else [".", *[f":(exclude){d.rstrip('/')}" for d in NOT_CODE]]
+    r = subprocess.run(["git", "-C", cwd, "diff", "--binary", "--no-ext-diff", "--no-color", base, snapshot_tree(cwd),
+                        "--", *paths], capture_output=True)
+    if r.returncode != 0:
+        die(f"cannot save {path}: {r.stderr.decode(errors='replace').strip()}")
+    if not r.stdout:
+        return False
+    if path.exists() and path.read_bytes() != r.stdout:
+        n = 1
+        while path.with_name(f"{path.stem}.{n}.patch").exists():
+            n += 1
+        path.rename(path.with_name(f"{path.stem}.{n}.patch"))
+    path.write_bytes(r.stdout)
+    return True
+
+
+def file_sig(f: str) -> str:
+    return sha256(Path(f)) if Path(f).is_file() else "absent"
 
 
 def tid_key(tid: str):
@@ -1109,6 +1161,7 @@ def cmd_wave_start(a) -> None:
     ex["current_batch"] = ids
     ex["pre_wave_sha"] = git("rev-parse", "HEAD")
     ex["finish_attempts"] = 0
+    ex["kept_shared"], ex["post_merge_outputs"] = [], {}
     tasks = state["tasks"]
     for tid in ids:
         tasks[tid]["status"] = "in_progress"
@@ -1144,8 +1197,8 @@ def cmd_wave_start(a) -> None:
 
 
 def cmd_wave_finish(a) -> None:
-    """Merge implementer branches, revert foreign shared-file edits, run post-merge commands,
-    gates and wiring. Idempotent: re-run it after each debugger fix."""
+    """Merge implementer branches, report shared-file edits nobody owns, run post-merge commands,
+    gates and wiring. Never discards work. Idempotent: re-run it after each debugger fix."""
     name = resolve_spec(a.spec)
     state = load_state(name)
     ex = state.setdefault("execution", {})
@@ -1163,6 +1216,8 @@ def cmd_wave_finish(a) -> None:
     here = git("branch", "--show-current")
     top = git("rev-parse", "--show-toplevel")
     failed, merged, notes = [], [], []
+    decisions: list[str] = []  # problems the orchestrator decides; a debugger cannot fix them
+    held: set[str] = set()     # tasks waiting for such a decision
 
     def fail(tid: str, why: str) -> None:
         tasks[tid]["status"] = "failed"
@@ -1186,10 +1241,19 @@ def cmd_wave_finish(a) -> None:
         br, wt = r.get("branch") or "", r.get("worktree") or ""
         isolated = bool(br) and br != here and wt and Path(wt).resolve() != Path(top).resolve()
         if isolated and git_run("rev-parse", "--verify", "--quiet", br).returncode == 0:
-            if not r.get("committed"):
-                fail(tid, f"work not committed in worktree {wt}")
-                git_run("worktree", "remove", "--force", wt)
+            loose = dirty_files(wt) if Path(wt).is_dir() else []
+            patch = run_dir(name) / f"wave-{w}-{tid}.patch"
+            saved = bool(loose) and save_patch(patch, "HEAD", cwd=wt)
+            tracked = set(git_run("-C", wt, "diff", "--name-only", "--no-renames", "-z", "HEAD").stdout.split("\0")) if loose else set()
+            mine = tracked | set(tasks[tid].get("files", [])) | set(r.get("files_changed") or [])
+            if loose and (not r.get("committed") or mine & set(loose)):
+                held.add(tid)
+                decisions.append(f"{tid}: uncommitted work in worktree {wt} ({', '.join(loose[:10])}); nothing was removed, "
+                                 f"copy in {patch}.\n  Commit it there (git -C {wt} add ... && git -C {wt} commit) and re-run "
+                                 f"wave-finish, or give the task up with wave-commit --fail {tid}.")
                 continue
+            if saved:
+                notes.append(f"{tid}: stray files in its worktree saved to {patch}: {', '.join(loose[:10])}")
             m = git_run("merge", "--no-edit", br)
             if m.returncode != 0:
                 git_run("merge", "--abort")
@@ -1207,21 +1271,35 @@ def cmd_wave_finish(a) -> None:
             fail(tid, "declared files missing: " + ", ".join(missing))
     save_state(name, state)
 
-    changed = sorted(set(git("diff", "--name-only", pre).splitlines() if pre else []) | set(dirty_files()))
+    changed = changed_since(pre)
     owned = {f for tid in ids for f in tasks[tid].get("files", [])}
-    for f in changed:
-        if f in set(get_path(state, "parallel.shared_files") or []) and f not in owned and pre:
-            git_run("checkout", pre, "--", f)
-            notes.append(f"reverted shared file {f} (no task in this wave owns it)")
-            append_log(state, "shared_file_reverted", wave=w, details=f)
+    shared = set(get_path(state, "parallel.shared_files") or [])
+    ex["kept_shared"] = sorted(set(ex.get("kept_shared") or []) | set(a.keep_shared or []))
+    outputs = ex.get("post_merge_outputs") or {}
+    foreign = [f for f in changed if pre and f in shared - owned - set(ex["kept_shared"]) and outputs.get(f) != file_sig(f)]
+    if foreign:
+        patch = run_dir(name) / f"wave-{w}-shared.patch"
+        save_patch(patch, pre, foreign)
+        lines = []
+        for f in foreign:
+            by = [tid for tid in ids if f in (results.get(tid, {}).get("files_changed") or [])]
+            lines.append(f"  {f} ({'reported by ' + ', '.join(by) if by else 'not reported by any task'})")
+        decisions.append("shared files changed that no task in this wave owns. Nothing was reverted; copy in " + f"{patch}:\n"
+                         + "\n".join(lines) + f"\n  Look at each diff (git diff {pre[:12]} -- <file>), then keep it: spec-state wave-finish {name} "
+                         "--keep-shared <file> ...\n  or undo that edit yourself and re-run wave-finish.")
+        append_log(state, "shared_file_foreign_edit", wave=w, details=", ".join(foreign))
+    before = {f: file_sig(f) for f in shared}
     problems: list[str] = []
     for c in get_path(state, "parallel.post_merge_commands") or []:
         r = subprocess.run(c, shell=True, capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
             problems.append(f"post-merge command failed: {c}\n{(r.stdout + r.stderr)[-1500:]}")
+    # files our own commands regenerate (lock files) are not foreign edits on the next run
+    outputs.update({f: file_sig(f) for f in shared - set(foreign) if file_sig(f) != before[f]})
+    ex["post_merge_outputs"] = outputs
     save_state(name, state)
 
-    live = [tid for tid in ids if tasks[tid].get("status") == "in_progress"]
+    live = [tid for tid in ids if tasks[tid].get("status") == "in_progress" and tid not in held]
     changed = [f for f in changed if Path(f).is_file()]
     found = lint_files(changed)
     if found:
@@ -1241,7 +1319,7 @@ def cmd_wave_finish(a) -> None:
                             " (see tasks.<id>.wiring in state.json and the task's 'Wire into' line)")
     ex = state.setdefault("execution", {})
     ex["finish_attempts"] = int(ex.get("finish_attempts") or 0) + (1 if problems else 0)
-    append_log(state, "wave_checked", wave=w, details=f"merged={merged} failed={len(failed)} problems={len(problems)}")
+    append_log(state, "wave_checked", wave=w, details=f"merged={merged} failed={len(failed)} problems={len(problems) + len(decisions)}")
     save_state(name, state)
 
     print(f"== wave {w} finish ==")
@@ -1252,10 +1330,15 @@ def cmd_wave_finish(a) -> None:
     print(gate_out or "gates: none run")
     if wiring_out:
         print("\n" + wiring_out)
-    if not problems:
+    if not problems and not decisions:
         print(f"\nOK. NEXT: review the wave (workflows/verify.js), then: spec-state wave-commit {name} [--fail T-x ...]")
         return
-    print("\nPROBLEMS:\n" + "\n\n".join(problems))
+    print("\nPROBLEMS:\n" + "\n\n".join(decisions + problems))
+    if decisions:
+        print("\nNEXT: decide on the uncommitted or unowned work above yourself first (no debugger for that)"
+              + ("; then handle the other problems." if problems else f", then re-run: spec-state wave-finish {name}"))
+    if not problems:
+        sys.exit(1)
     if ex["finish_attempts"] <= 2:
         print(f"\nNEXT: dispatch spec-debugger with the problems above (attempt {ex['finish_attempts']}/2), "
               f"then re-run: spec-state wave-finish {name}")
@@ -1318,6 +1401,11 @@ def cmd_wave_rollback(a) -> None:
     ids, pre = ex.get("current_batch") or [], ex.get("pre_wave_sha")
     if not ids or not pre:
         die("no wave in progress")
+    w = current_wave_index(state)
+    patches = []
+    patch = run_dir(name) / f"wave-{w}-rollback.patch"
+    if save_patch(patch, pre):
+        patches.append(patch)
     # only worktrees this wave's implementers reported; never guess at other worktrees
     res = run_dir(name) / f"wave-{current_wave_index(state)}-results.json"
     if res.exists():
@@ -1325,6 +1413,9 @@ def cmd_wave_rollback(a) -> None:
         for r in (raw.get("results", raw) if isinstance(raw, dict) else raw):
             wt, br = (r.get("worktree"), r.get("branch")) if isinstance(r, dict) else (None, None)
             if wt and Path(wt).resolve() != Path(git("rev-parse", "--show-toplevel")).resolve():
+                patch = run_dir(name) / f"wave-{w}-{r.get('task')}-rollback.patch"
+                if Path(wt).is_dir() and save_patch(patch, pre, cwd=wt):
+                    patches.append(patch)
                 git_run("worktree", "remove", "--force", wt)
                 if br:
                     git_run("branch", "-D", br)
@@ -1335,11 +1426,13 @@ def cmd_wave_rollback(a) -> None:
     for tid in ids:
         state["tasks"][tid]["status"] = "pending"
         rewrite_task_field(name, tid, "Status", "pending")
-    w = current_wave_index(state)
     ex["current_batch"], ex["pre_wave_sha"], ex["finish_attempts"] = [], None, 0
     append_log(state, "wave_rolled_back", wave=w, details=f"reset to {pre}")
     save_state(name, state)
-    print(f"wave {w} rolled back to {pre}; tasks {', '.join(ids)} are pending\n{resume_hint(name)}")
+    print(f"wave {w} rolled back to {pre}; tasks {', '.join(ids)} are pending")
+    if patches:
+        print("the undone work is saved (restore with git apply): " + ", ".join(map(str, patches)))
+    print(resume_hint(name))
 
 
 # ---------------------------------------------------------------- telemetry
@@ -2380,7 +2473,7 @@ def main(argv: list[str] | None = None) -> None:
     add("exec-start", cmd_exec_start, help="mark spec as executing (enables hook gates)")
     add("exec-end", cmd_exec_end, help="clear executing marker")
     p = add("wave-start", cmd_wave_start, help="open the next wave: dirty-tree guard, tasks in_progress, write run/wave-N-args.json"); p.add_argument("--no-parallel", action="store_true"); p.add_argument("--allow-dirty", action="store_true")
-    p = add("wave-finish", cmd_wave_finish, help="merge worktrees, post-merge cmds, gates, wiring (idempotent; re-run after fixes)"); p.add_argument("--results", help="Workflow result JSON (default run/wave-N-results.json)")
+    p = add("wave-finish", cmd_wave_finish, help="merge worktrees, post-merge cmds, gates, wiring (idempotent; re-run after fixes)"); p.add_argument("--results", help="Workflow result JSON (default run/wave-N-results.json)"); p.add_argument("--keep-shared", nargs="*", metavar="FILE", help="accept these edits to parallel.shared_files that no task of the wave owns")
     p = add("wave-commit", cmd_wave_commit, help="finalize the open wave and git commit it"); p.add_argument("--fail", nargs="*", help="task ids to mark failed (e.g. reviewer-rejected)")
     add("wave-rollback", cmd_wave_rollback, help="reset to the pre-wave commit; batch tasks back to pending")
     add("timing", cmd_timing, help="time and tokens per phase, wave and agent")

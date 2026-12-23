@@ -1,0 +1,13 @@
+# Changelog
+
+Behaviour changes are marked **Changed behaviour**.
+
+## Unreleased
+
+- **Changed behaviour** `wave-finish` no longer reverts edits to `parallel.shared_files` that no task of
+  the wave owns. The edit stays in the tree, a copy goes to `run/wave-N-shared.patch`, and it is reported
+  as a PROBLEM. Keep it with the new `wave-finish --keep-shared <file> ...`, or undo it yourself.
+- **Changed behaviour** `wave-finish` no longer deletes a worktree that holds uncommitted work, and no longer
+  fails its task. It reports a PROBLEM; commit the work there and re-run. Stray files that no task reported
+  are saved to `run/wave-N-T-x.patch` before a merged worktree is removed.
+- **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.
