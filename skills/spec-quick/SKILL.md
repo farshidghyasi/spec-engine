@@ -45,6 +45,11 @@ Quick specs are risk tier `low`: gates, test-lint and wiring run; tester and rev
 change touches money, auth, personal data or a migration, stop and use `/spec` instead.
 7. Report `$SS status <name>` and the changed files. Do not suggest `/spec-accept` or `/spec-docs`.
 
+## Agents that stop early
+
+If an agent returns nothing or a partial report, continue it once: "Agents that stop early" in
+`${CLAUDE_PLUGIN_ROOT}/references/execution-core.md`.
+
 ## Telemetry
 
 After each agent dispatch, record what the Agent/Workflow tool reported:

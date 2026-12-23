@@ -7,7 +7,8 @@ export const meta = {
 // args (built by the orchestrator from spec-state):
 // { spec, wave, groups: [[taskId]], sequential: [taskId],
 //   tasks: { [id]: { block, files: [], wireInto } },   // block = the task's section of tasks.md
-//   summary, manifest, lessons, fullSpec }               // strings; fullSpec may be ""
+//   summary, manifest, lessons, fullSpec,                // strings; fullSpec may be ""
+//   runDir }                                             // absolute path of the spec's run/ folder
 
 const RESULT = {
   type: 'object',
@@ -21,6 +22,7 @@ const RESULT = {
     tests_run: { type: 'string', description: 'test command and its summary line' },
     wiring_evidence: { type: 'string', description: 'grep command and output that shows the import chain, or why n/a' },
     out_of_scope: { type: 'array', items: { type: 'string' }, description: 'OUT-OF-SCOPE / SIGNATURE BREAK notes for the orchestrator' },
+    incomplete: { type: 'boolean', description: 'true if you ran out of turns; what is left is in the partial file' },
     notes: { type: 'string', description: 'first line: one-line summary of what was delivered (path and symbol); later waves see it' },
   },
   required: ['task', 'failed', 'committed', 'files_changed'],
@@ -56,18 +58,35 @@ function implOpts(id, isParallel) {
   return o
 }
 
+// An agent that hits maxTurns (or dies) gives null or throws. It gets one continuation, which starts from the
+// partial results the first run saved; a second silence is reported by the caller of this function.
+const partialFile = label => `${args.runDir || `.claude/specs/${args.spec}/run`}/wave-${args.wave}-partial-${label.replace(':', '-')}.md`
+async function untilReported(prompt, opts) {
+  const file = partialFile(opts.label)
+  const run = (p, o) => agent(p, o).catch(e => { log(`${o.label} stopped: ${e.message}`); return null })
+  const first = await run(`${prompt}\n\nPartial file (absolute path, overwrite an old one): ${file}`, opts)
+  if (first && !first.incomplete) return first
+  log(`${opts.label} stopped without a full report; continuing it once`)
+  const again = await run([
+    `You continue an earlier run of this task that stopped before it reported. Read its partial results first: ${file}`,
+    first ? `Its last report: ${JSON.stringify(first)}` : 'It left no report. If the partial file is missing, check the checkout for finished work before you start.',
+    'Do only what is left. If the partial file names another checkout, bring that work into yours first (its commits, and `git -C <path> diff HEAD | git apply`, plus untracked files); change nothing there.',
+    '', prompt, '', `Partial file: ${file}`,
+  ].join('\n'), { ...opts, label: `${opts.label}:continue` })
+  return again || first
+}
+
+async function implement(id, isParallel) {
+  const r = await untilReported(implPrompt(id, isParallel), implOpts(id, isParallel))
+  if (!r) return { task: id, failed: true, committed: false, files_changed: [], notes: `agent stopped twice without a report; partial results: ${partialFile(`impl:${id}`)}` }
+  return { ...r, task: id, failed: r.failed || !!r.incomplete }
+}
+
 const results = []
 for (const group of args.groups) {
   // groups conflict on files with each other, so this barrier between groups is required
-  const r = await parallel(group.map(id => () => agent(implPrompt(id, group.length > 1), implOpts(id, group.length > 1))))
-  const got = r.filter(Boolean)
-  const lost = group.filter(id => !got.some(x => x.task === id))
-  if (lost.length) log(`implementers returned nothing for: ${lost.join(', ')}`)
-  results.push(...got, ...lost.map(id => ({ task: id, failed: true, committed: false, files_changed: [], notes: 'agent returned no result' })))
+  results.push(...await parallel(group.map(id => () => implement(id, group.length > 1))))
   log(`group done: ${group.join(', ')}`)
 }
-for (const id of args.sequential || []) {
-  const r = await agent(implPrompt(id, false), implOpts(id, false))
-  results.push(r || { task: id, failed: true, committed: false, files_changed: [], notes: 'agent returned no result' })
-}
+for (const id of args.sequential || []) results.push(await implement(id, false))
 return results

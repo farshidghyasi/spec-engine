@@ -1344,7 +1344,7 @@ def cmd_wave_start(a) -> None:
         "tasks": {tid: {"block": task_block(name, tid), "files": tasks[tid].get("files", []), "risk": tasks[tid].get("risk", "normal"),
                         "wireInto": parse_tasks_md(name)[tid]["fields"].get("wire into", "")} for tid in ids},
         "summary": summary_text(name, state), "manifest": manifest_text(state),
-        "lessons": lessons, "fullSpec": full,
+        "lessons": lessons, "fullSpec": full, "runDir": str(run_dir(name).resolve()),
     }
     out = run_dir(name) / f"wave-{w}-args.json"
     out.write_text(json.dumps(wargs, indent=2) + "\n")

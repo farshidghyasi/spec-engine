@@ -26,6 +26,11 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 5. `$SS integrity <spec> --update`. If the phase was `validated` or later, `$SS phase <spec> spec`
    and suggest `/spec-validate`.
 
+## Agents that stop early
+
+If an agent returns nothing or a partial report, continue it once: "Agents that stop early" in
+`${CLAUDE_PLUGIN_ROOT}/references/execution-core.md`.
+
 ## Telemetry
 
 After each agent dispatch, record what the Agent/Workflow tool reported:

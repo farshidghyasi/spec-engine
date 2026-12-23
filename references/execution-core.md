@@ -20,6 +20,21 @@ takes the spec name first; `$SS -h` lists them.
   agent's self-report.
 - **Autonomy**: never call AskUserQuestion during execution. Decide, log with `$SS log`, continue.
 
+## Agents that stop early
+
+Sonnet agents have a turn limit (`maxTurns`) and are cut off at it. They know the limit and save partial
+results. When one returns nothing, or a report that says it is partial, continue it **once**; never
+treat silence as success and never start over from zero:
+
+- Workflows do this themselves (`run/wave-N-partial-*.md`). A tester that stays silent has the verdict
+  `NO_REPORT`: its task is not verified.
+- Agent tool: name a partial file in every dispatch (`<absolute spec dir>/run/partial-<agent>.md`). To
+  continue, use SendMessage to the same agent if you can, otherwise dispatch a new one with the original
+  prompt plus "you continue an earlier run; read <partial file> first".
+- `spec-validator` is read-only: it returns `VALIDATION PARTIAL` with a `Not checked` list. Dispatch it again
+  with that report in the prompt.
+- Still unfinished after the continuation: treat the work as failed and say what is missing.
+
 ## Step 0: Preflight (once per invocation)
 
 ```
@@ -111,14 +126,15 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
 
 1. Read `${CLAUDE_PLUGIN_ROOT}/workflows/verify.js` and call **Workflow** with `args` =
    `{ spec, wave, ids, tasks: { id: { block, handoff, risk } }, diff: <git diff <pre_wave_sha>>,
-   wiringEvidence: <the wiring section of wave-finish's output>, design: <design.md>, team: <true in /spec-team> }`
+   wiringEvidence: <the wiring section of wave-finish's output>, design: <design.md>, team: <true in /spec-team>,
+   runDir: <from the args file> }`
    (`block` from the args file, `pre_wave_sha` from `$SS get <spec> execution.pre_wave_sha`).
    Review depth follows each task's story risk: `high` deep, `normal` standard, `low` neither tester
    nor reviewer (a wave of only low-risk tasks skips the review). Team mode runs one `spec-tester` per
    non-low task first.
 2. Write `review.report` to `evidence/reviews/wave-N.md` and each `review.critical` entry to
    `handoffs/security-T-X-critical.md`; add the counts to `security.findings` with `$SS set`.
-3. Tester failures and CRITICAL findings: `spec-debugger` (max 2 per issue), then
+3. Tester failures (`NO_REPORT`: test that task yourself or list it as not verified) and CRITICAL findings: `spec-debugger` (max 2 per issue), then
    `$SS wave-finish <spec> --after-debugger`. Unresolved CRITICAL: `$SS log <spec> unresolved_critical --wave N` and continue. Rejected
    non-security tasks: debugger once, then continue.
 4. `$SS wave-commit <spec> [--fail <ids still rejected>]`: marks tasks completed (wired yes/n/a) or

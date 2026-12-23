@@ -59,6 +59,9 @@ $SS decide <spec> add --kind owner --text "<decision>" --area <money|security|da
 
 If the user supplies a written brief, record its decisions the same way.
 
+If an agent returns nothing or a partial report, continue it once: "Agents that stop early" in
+`${CLAUDE_PLUGIN_ROOT}/references/execution-core.md`.
+
 **Telemetry**: after every agent dispatch in this skill, record it with the usage the Agent tool reports:
 `$SS tokens-add <spec> <total_tokens> --phase <plan|threat-model|consensus|tasks> --agent <agent> --model <opus|sonnet> --seconds <duration>`.
 

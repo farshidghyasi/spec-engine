@@ -1104,5 +1104,10 @@ jobs:
         self.assertIn("prototype, no tests yet", self.ss("wave-finish", "demo").stdout)
 
 
+    def test_wave_args_name_the_run_dir_absolutely(self):
+        run = self.open_wave()  # agents in worktrees save partial results there
+        self.assertEqual(json.loads((run / "wave-0-args.json").read_text())["runDir"], str(run.resolve()))
+
+
 if __name__ == "__main__":
     unittest.main()
