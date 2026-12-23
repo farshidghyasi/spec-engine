@@ -501,6 +501,55 @@ class SpecStateTest(unittest.TestCase):
         self.assertEqual(st["tasks"]["T-1"]["status"], "failed")
         self.assertIn("wave_commit_forced", [e["event"] for e in st["audit_log"]])
 
+    # ------------------------------------------------------------ wave-commit stages only the wave's files
+
+    def committed(self):
+        out = subprocess.run(["git", "show", "--name-only", "--format=", "-z", "HEAD"], capture_output=True, text=True).stdout
+        return {f for f in out.split("\0") if f and not f.startswith(".claude/")}
+
+    def test_wave_commit_leaves_foreign_files_alone(self):
+        run = self.open_wave(shared=["package.json"])
+        self.write_types()
+        Path("src/app").mkdir()
+        Path("src/app/[id] ü.ts").write_text("export const x = 1\n")  # reported, not declared; awkward name
+        Path("package.json").write_text('{"name": "kept"}\n')
+        Path("other-session.ts").write_text("half done\n")
+        Path("staged-by-other.ts").write_text("staged\n")
+        subprocess.run(["git", "add", "staged-by-other.ts"], check=True)
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts", "src/app/[id] ü.ts", "gone.ts"])]))
+        r = self.ss("wave-finish", "demo", "--keep-shared", "package.json")
+        self.assertIn("other-session.ts", r.stdout)  # named before the commit, while it can still be decided
+        r = self.ss("wave-commit", "demo")
+        self.assertEqual(self.committed(), {"src/types.ts", "src/app/[id] ü.ts", "package.json"})
+        self.assertIn("other-session.ts", r.stdout)
+        self.assertIn("staged-by-other.ts", r.stdout)
+        status = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(sorted(status), ["?? .claude/specs/demo/run/", "?? other-session.ts", "A  staged-by-other.ts"])
+
+    def test_wave_commit_include_adds_named_files(self):
+        run = self.open_wave()
+        self.write_types()
+        Path("helper.ts").write_text("export const h = 1\n")
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo")
+        self.ss("wave-commit", "demo", "--include", "helper.ts")
+        self.assertEqual(self.committed(), {"src/types.ts", "helper.ts"})
+
+    def test_failed_git_commit_books_nothing(self):
+        run = self.open_wave()
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo")
+        hook = Path(".git/hooks/pre-commit")
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        before = self.state()
+        self.assertNotEqual(self.ss("wave-commit", "demo", ok=False).returncode, 0)
+        self.assertEqual(self.state(), before)
+        hook.unlink()
+        self.ss("wave-commit", "demo")
+
     # ------------------------------------------------------------ telemetry
 
     def test_tokens_add_records_dispatches_and_timing_reports_them(self):

@@ -14,4 +14,9 @@ Behaviour changes are marked **Changed behaviour**.
   files (specs excluded). `--force` overrides it and is logged as `wave_commit_forced`; giving tasks up after
   a STOP is now `wave-commit --force --fail <ids>`. A wave opened with an older version needs one more
   `wave-finish` before its commit.
+- **Changed behaviour** `wave-commit` no longer runs `git add -A`. It commits files the wave's tasks own or
+  reported, kept shared files, post-merge output and the spec's folder, and lists the rest
+  (`--include <file> ...` adds some of them). Files other people staged stay staged and out of the commit.
+- `wave-commit` leaves the wave open and the state untouched when git refuses the commit (for example a
+  failing pre-commit hook). Before, the tasks were booked although nothing was committed.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.
