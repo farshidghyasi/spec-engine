@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1214,6 +1215,108 @@ jobs:
             review={"verdict": "REJECTED", "report": "## T-1\nleaks data", "critical": [], "counts": {"critical": 0, "high": 1, "medium": 0}})]))
         self.assertIn("REVIEW: T-1 REJECTED", self.ss("wave-finish", "demo").stdout)
         self.assertIn("leaks data", Path(".claude/specs/demo/evidence/reviews/wave-0-tasks.md").read_text())
+
+
+    def test_a_file_the_task_deletes_is_not_missing(self):
+        run = self.open_wave()
+        self.write_types()
+        Path("src/old.ts").write_text("export const old = 1\n")
+        self.commit_all("old file")
+        pre = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.ss("set", "demo", "execution.pre_wave_sha", pre)
+        self.ss("set", "demo", "tasks.T-1.files", '["src/types.ts", "src/old.ts"]')
+        Path("src/old.ts").unlink()
+        res = run / "wave-0-results.json"
+        # deleted but not reported: still a failure, nobody said it was meant
+        res.write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.assertIn("declared files missing: src/old.ts", self.ss("wave-finish", "demo").stdout)
+        self.ss("set-task", "demo", "T-1", "--status", "in_progress")
+        res.write_text(json.dumps([self.result("T-1", ["src/types.ts", "src/old.ts"])]))
+        r = self.ss("wave-finish", "demo")
+        self.assertIn("failed: -", r.stdout)
+        self.assertIn("deleted: src/old.ts", r.stdout)
+        self.ss("wave-commit", "demo")
+        self.assertEqual(subprocess.run(["git", "ls-files", "src/old.ts"], capture_output=True, text=True).stdout, "")
+
+    def test_a_file_left_out_on_purpose_needs_a_reason(self):
+        run = self.open_wave()
+        self.write_types()
+        self.ss("set", "demo", "tasks.T-1.files", '["src/types.ts", "src/extra.ts"]')
+        res = run / "wave-0-results.json"
+        res.write_text(json.dumps([self.result("T-1", ["src/types.ts"], not_created=[{"file": "src/extra.ts", "why": ""}])]))
+        self.assertIn("declared files missing: src/extra.ts", self.ss("wave-finish", "demo").stdout)
+        self.ss("set-task", "demo", "T-1", "--status", "in_progress")
+        res.write_text(json.dumps([self.result("T-1", ["src/types.ts"], not_created=[{"file": "src/extra.ts", "why": "types.ts has it"}])]))
+        r = self.ss("wave-finish", "demo")
+        self.assertIn("failed: -", r.stdout)
+        self.assertIn("not created: src/extra.ts (types.ts has it)", r.stdout)
+
+    def test_rows_rule_follows_test_helpers_one_level(self):
+        self.make_spec()
+        for d in ("e2e/helpers", "tests", "src"):
+            Path(d).mkdir(parents=True, exist_ok=True)
+        Path("e2e/helpers/event.ts").write_text('import { db } from "@/db"\nexport const signedEvent = () => db.insert(events).values({})\n')
+        Path("e2e/helpers/read.ts").write_text('export const count = () => db.select().from(events)\n')
+        Path("src/service.ts").write_text('export const createdBy = () => db.insert(events)\n')
+        body = 'import {{ db }} from "@/db"\nimport {{ x }} from "{}"\ntest("a", async () => {{ await x(); await db.select().from(events) }})\n'
+        found = {}
+        for n, imp in (("helper", "../e2e/helpers/event"), ("reader", "../e2e/helpers/read"), ("code", "../src/service")):
+            Path(f"tests/{n}.test.ts").write_text(body.format(imp))
+            found[n] = "depends-on-existing-rows" in self.ss("test-lint", "demo", "--files", f"tests/{n}.test.ts", ok=False).stdout
+        # production code that writes proves nothing about the rows this test reads
+        self.assertEqual(found, {"helper": False, "reader": True, "code": True})
+
+    def test_server_actions_and_type_imports_are_fine_in_client_files(self):
+        self.make_spec()
+        Path("src").mkdir(exist_ok=True)
+        Path("src/db.ts").write_text('import { Pool } from "pg"\nexport type Row = {}\nexport const db = new Pool()\n')
+        Path("src/actions.ts").write_text('"use server"\nimport { db } from "./db"\nexport async function save() { return db }\n')
+        Path("src/helper.ts").write_text('import { db } from "./db"\nexport const h = db\n')
+        Path("src/ok.tsx").write_text('"use client"\nimport { save } from "./actions"\nimport type { Row } from "./db"\nexport const B = save\n')
+        Path("src/bad.tsx").write_text('"use client"\nimport { h } from "./helper"\nexport const B = h\n')
+        self.assertNotIn("server-import", self.ss("test-lint", "demo", "--files", "src/ok.tsx", ok=False).stdout)
+        self.assertIn("src/bad.tsx: server-import-in-client", self.ss("test-lint", "demo", "--files", "src/bad.tsx", ok=False).stdout)
+
+    def test_init_accepts_a_folder_without_spec_files(self):
+        Path(".claude/specs/demo/run").mkdir(parents=True)
+        Path(".claude/specs/demo/run/registry.md").write_text("facts\n")
+        self.ss("init", "demo")
+        self.assertEqual(Path(".claude/specs/demo/run/registry.md").read_text(), "facts\n")
+        for f in ("requirements.md", "design.md", "tasks.md", "decisions.json"):  # one file of a spec is enough to refuse
+            shutil.rmtree(".claude/specs/demo")
+            Path(".claude/specs/demo").mkdir()
+            Path(f".claude/specs/demo/{f}").write_text("mine\n")
+            self.assertEqual(self.ss("init", "demo", ok=False).returncode, 1, f)
+            self.assertEqual(Path(f".claude/specs/demo/{f}").read_text(), "mine\n")
+
+
+    def test_a_task_that_only_deletes_needs_no_wiring(self):
+        run = self.open_wave()
+        Path("src").mkdir()
+        Path("src/types.ts").write_text("export const old = 1\n")
+        self.commit_all("old file")
+        pre = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.ss("set", "demo", "execution.pre_wave_sha", pre)
+        self.ss("set-task", "demo", "T-1", "--wired", "pending")
+        Path("src/types.ts").unlink()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo")
+        self.assertEqual(self.state()["tasks"]["T-1"]["wired"], "n/a")
+
+    def test_a_task_without_changes_needs_a_reason_and_a_review(self):
+        run = self.open_wave()
+        self.write_types()
+        self.commit_all("already there")
+        res = run / "wave-0-results.json"
+        ok = {"verdict": "APPROVED", "report": "criteria hold", "critical": [], "counts": {}}
+        for kw, passes in (({}, False), ({"no_change": "already there"}, False),
+                           ({"no_change": "already there", "review": {**ok, "verdict": "NO_REVIEW"}}, False), ({"review": ok}, False),
+                           ({"no_change": "already there", "review": ok}, True)):
+            self.ss("set-task", "demo", "T-1", "--status", "in_progress")
+            res.write_text(json.dumps([self.result("T-1", [], **kw)]))
+            out = self.ss("wave-finish", "demo", ok=False).stdout
+            self.assertEqual("failed: -" in out, passes, f"{kw}\n{out}")
+        self.assertIn("T-1 needed no change: already there", out)
 
 
 if __name__ == "__main__":

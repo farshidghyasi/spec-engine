@@ -4,6 +4,13 @@ Behaviour changes are marked **Changed behaviour**.
 
 ## Unreleased
 
+- **Changed behaviour** `wave-finish` no longer fails a task for a declared file it deleted and reported, or left out
+  with a reason (`not_created`). A task that changed nothing passes if it says why (`no_change`) and its reviewer agrees.
+- **Changed behaviour** test-lint `depends-on-existing-rows` also looks at the test helpers a test imports directly.
+- **Changed behaviour** test-lint `server-import-in-client` ignores type-only imports and stops at `"use server"` modules.
+  The local 3.1.1 had this fix; 3.2.0 was released without it.
+- **Changed behaviour** `init` accepts an existing folder that holds no spec file yet, for example only `run/`.
+
 - **Changed behaviour** Gates run at the same time (`gates_serial=1` in `init.sh` for the old order), and a gate
   that passed is skipped while no file changed (`run-gates --no-cache` runs it anyway). A gate that times out is
   a FAIL; before, it crashed `run-gates`.

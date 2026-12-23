@@ -100,7 +100,8 @@ In task order it merges each worktree branch (a conflict aborts that merge and f
 which re-runs sequentially next wave), removes merged worktrees, fails tasks with no result, no changes or
 missing files, reports edits to `parallel.shared_files` that no task in the wave owns, runs
 `parallel.post_merge_commands`, the gates in diff mode with the secret scan, and `verify-wired` on the
-surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main tree is kept;
+surviving tasks. A declared file counts as delivered when the task deleted it and reported that, or names it in
+`not_created` with a reason; a task with `no_change` passes only if its reviewer approved it (results in `tasks.<id>.wiring`). Uncommitted work in the main tree is kept;
 `wave-commit` commits the wave's part of it.
 
 - Exit 0: go to Step 4.
