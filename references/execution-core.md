@@ -76,8 +76,8 @@ $SS wave-finish <spec>
 ```
 
 In task order it merges each worktree branch (a conflict aborts that merge and fails only that task,
-which re-runs sequentially next wave), removes worktrees, fails tasks with no result, no changes or
-missing files, reverts edits to `parallel.shared_files` that no task in the wave owns, runs
+which re-runs sequentially next wave), removes merged worktrees, fails tasks with no result, no changes or
+missing files, reports edits to `parallel.shared_files` that no task in the wave owns, runs
 `parallel.post_merge_commands`, the gates in diff mode with the secret scan, and `verify-wired` on the
 surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main tree is kept and
 committed by `wave-commit`.
@@ -87,6 +87,14 @@ committed by `wave-commit`.
   evidence is in `evidence/tests/`; for wiring, the task's `Wire into` line), then run `wave-finish`
   again. After 2 attempts it says STOP and prints the `wave-commit --fail` / `wave-rollback` choice:
   take `wave-commit --fail <ids>` unless the wave broke the build, then `wave-rollback`.
+- **It never discards work.** Two problems are yours to decide, not a debugger's; both leave the files
+  where they are and put a copy in `run/wave-N-*.patch`:
+  - *Shared file changed, no owner*: read the diff. Wanted (a finished fix, a package you installed for
+    the wave) -> `$SS wave-finish <spec> --keep-shared <file> ...` (remembered for this wave).
+    Unwanted -> undo that edit yourself and re-run.
+  - *Uncommitted work in a worktree*: commit it there and re-run, or give the task up with
+    `wave-commit --fail`.
+- `wave-rollback` saves everything it undoes to `run/wave-N-rollback.patch` (`git apply` restores it).
 - Config-only tasks with no exports: `$SS set-task <spec> T-X --wired n/a` with a logged reason, then re-run.
 - Several failing tasks: debuggers run one at a time (they share the working tree).
 

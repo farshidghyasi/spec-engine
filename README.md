@@ -84,8 +84,8 @@ python3 scripts/spec-state.py -h
    finished tasks, import manifest of earlier waves by path and symbol).
 3. Implementers (Sonnet) run in isolated worktrees with only their task, their file boundaries and that
    context.
-4. `wave-finish`: merges branches in task order (a conflict fails only that task), reverts foreign
-   shared-file edits, checks declared files, runs post-merge commands, the gates (lint, typecheck, test,
+4. `wave-finish`: merges branches in task order (a conflict fails only that task), reports shared-file
+   edits nobody owns (never reverts them), checks declared files, runs post-merge commands, the gates (lint, typecheck, test,
    secret scan) in diff mode and `verify-wired`. Idempotent: the debugger fixes what it reports (2
    attempts) and it runs again.
 5. One Opus review per wave covering quality, architecture, cross-task consistency and security.
