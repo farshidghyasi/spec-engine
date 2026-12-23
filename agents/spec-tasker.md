@@ -164,6 +164,8 @@ Each task MUST declare which files it will create or modify in the **Files** fie
 3. Use relative paths from the project root (e.g., `src/services/user-service.ts`, `tests/user-service.test.ts`)
 4. Include both source and test files
 5. For setup/scaffolding tasks, list config files and new directories
+6. Exact paths only, never placeholders or globs (`drizzle/<NNNN>_x.sql`, `src/*.ts`): `validate` rejects
+   them. For a migration, look up the highest existing number and write the next one
 
 ### File-conflict rules:
 - **No overlap within a wave**: If two tasks in the same wave would modify the same file, move one to a later sub-wave

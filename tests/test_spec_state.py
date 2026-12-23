@@ -979,5 +979,29 @@ jobs:
         self.assertEqual(self.wired_for(["src/pages/about.tsx"])[0], "yes")
 
 
+    # ------------------------------------------------------------ placeholders in Files
+
+    def validate_files(self, files):
+        Path(".claude/specs/demo/tasks.md").write_text(TASKS_MD.replace("- **Files**: src/util.ts", f"- **Files**: {files}"))
+        self.ss("sync-tasks", "demo")
+        return self.ss("validate", "demo", ok=False)
+
+    def test_validate_rejects_placeholders_in_files(self):
+        self.ss("init", "demo")
+        for f in ("docs/<NNNN>_x.md", "docs/NNNN_x.md", "docs/XXXX-x.md", "src/*.ts", "src/{{name}}.ts", "src/<feature>/a.ts"):
+            r = self.validate_files(f"src/util.ts, {f}")
+            self.assertEqual(r.returncode, 1, f)
+            self.assertIn(f"T-3: Files entry '{f}'", r.stdout)
+        for f in ("app/[id]/page.tsx", "app/[...slug]/page.tsx", "app/[[...all]]/page.tsx", "app/(shop)/@modal/page.tsx",
+                  "docs/0042_x.md", "src/XXLButton.tsx", "routes/$id.tsx"):
+            self.assertEqual(self.validate_files(f).returncode, 0, f)
+
+    def test_placeholders_of_finished_tasks_do_not_block_a_running_spec(self):
+        self.ss("init", "demo")
+        self.assertEqual(self.validate_files("docs/<NNNN>_x.md").returncode, 1)
+        self.ss("set-task", "demo", "T-3", "--status", "completed")
+        self.ss("validate", "demo")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,7 +26,7 @@ takes the spec name first; `$SS -h` lists them.
 $SS phase-gate <spec> validated        # stop with its message if it fails
 $SS deps <spec>                        # cross-spec dependency gate
 $SS drift <spec>                       # exit 1 => referenced files changed
-$SS validate <spec>                    # tasks.md <-> state.json structure
+$SS validate <spec>                    # tasks.md <-> state.json structure; exact paths in Files
 $SS integrity <spec>                   # warn on mismatch, then: $SS integrity <spec> --update
 $SS detect-gates <spec>                # no-op if init.sh already has gates
 $SS exec-start <spec>
