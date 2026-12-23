@@ -84,8 +84,10 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
 
 - Exit 0: go to Step 4.
 - Exit 1: it prints the problems and the next action. Dispatch `spec-debugger` with them (gate
-  evidence is in `evidence/tests/`; for wiring, the task's `Wire into` line), then run `wave-finish`
-  again. After 2 attempts it says STOP and prints the `wave-commit --force --fail` /
+  evidence is in `evidence/tests/`; for wiring, the task's `Wire into` line), then run
+  `$SS wave-finish <spec> --after-debugger`. Only that flag counts an attempt; a repeat after your own small
+  fix (results file, `set-task`) is plain `wave-finish` and free. Never leave the flag out after a debugger
+  run: it is what ends the loop. After 2 attempts it says STOP and prints the `wave-commit --force --fail` /
   `wave-rollback` choice: take `wave-commit --force --fail <ids>` unless the wave broke the build, then `wave-rollback`.
 - **It never discards work.** Two problems are yours to decide, not a debugger's; both leave the files
   where they are and put a copy in `run/wave-N-*.patch`:
@@ -114,8 +116,8 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
    non-low task first.
 2. Write `review.report` to `evidence/reviews/wave-N.md` and each `review.critical` entry to
    `handoffs/security-T-X-critical.md`; add the counts to `security.findings` with `$SS set`.
-3. Tester failures and CRITICAL findings: `spec-debugger` (max 2 per issue), then `$SS wave-finish`
-   again. Unresolved CRITICAL: `$SS log <spec> unresolved_critical --wave N` and continue. Rejected
+3. Tester failures and CRITICAL findings: `spec-debugger` (max 2 per issue), then
+   `$SS wave-finish <spec> --after-debugger`. Unresolved CRITICAL: `$SS log <spec> unresolved_critical --wave N` and continue. Rejected
    non-security tasks: debugger once, then continue.
 4. `$SS wave-commit <spec> [--fail <ids still rejected>]`: marks tasks completed (wired yes/n/a) or
    failed, clears the batch and makes the single wave commit. It refuses unless the last `wave-finish`

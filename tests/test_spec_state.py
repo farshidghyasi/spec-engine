@@ -1037,5 +1037,35 @@ jobs:
         self.assertFalse(self.rows_flagged("import { db } from '@/db/client'\nawait db.insert(o)\nawait db.query('SELECT * FROM o')\n"))
 
 
+    # ------------------------------------------------------------ debugger attempts
+
+    def test_only_debugger_runs_count_as_attempts(self):
+        run = self.open_wave(gates='gates=("test:false")')
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        for _ in range(4):  # repeated after bookkeeping fixes
+            out = self.ss("wave-finish", "demo", ok=False).stdout
+            self.assertIn("attempt 1/2", out)
+            self.assertNotIn("STOP", out)
+        self.assertIn("wave-finish demo --after-debugger", out)  # the printed command does the counting
+        self.assertIn("attempt 2/2", self.ss("wave-finish", "demo", "--after-debugger", ok=False).stdout)
+        self.assertIn("attempt 2/2", self.ss("wave-finish", "demo", ok=False).stdout)
+        self.assertIn("STOP: 2 debugger attempts used", self.ss("wave-finish", "demo", "--after-debugger", ok=False).stdout)
+        self.ss("wave-commit", "demo", "--force", "--fail", "T-1")
+        self.ss("wave-start", "demo")
+        self.assertEqual(self.state()["execution"]["debugger_runs"], 0)
+
+    def test_open_wave_of_an_older_version_starts_counting_at_zero(self):
+        run = self.open_wave(gates='gates=("test:false")')
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        p = Path(".claude/specs/demo/state.json")
+        st = self.state()
+        st["execution"].pop("debugger_runs", None)
+        st["execution"]["finish_attempts"] = 3
+        p.write_text(json.dumps(st))
+        self.assertIn("attempt 1/2", self.ss("wave-finish", "demo", ok=False).stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

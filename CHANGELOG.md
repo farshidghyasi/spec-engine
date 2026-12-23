@@ -32,4 +32,7 @@ Behaviour changes are marked **Changed behaviour**.
   database client (a driver, an ORM, or a project module named `db`, `database`, `prisma`, `drizzle` or
   `knex`), and only at code and at SQL handed to the database. "Select row a" in a label, comment or test
   name no longer triggers it. Tests that get their connection from a global or another module are missed.
+- **Changed behaviour** Only debugger runs count towards the two attempts before STOP:
+  `wave-finish --after-debugger` counts one, a plain repeat counts nothing. `execution.finish_attempts` is
+  replaced by `execution.debugger_runs`; a wave opened with an older version starts at 0.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.
