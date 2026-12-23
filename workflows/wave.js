@@ -25,7 +25,7 @@ const RESULT = {
     wiring_evidence: { type: 'string', description: 'grep command and output that shows the import chain, or why n/a' },
     not_created: { type: 'array', items: { type: 'object', properties: { file: { type: 'string' }, why: { type: 'string' } }, required: ['file', 'why'] }, description: 'files the task declares that you rightly did not create' },
     no_change: { type: 'string', description: 'only if the code already meets every criterion and you changed nothing: the proof, criterion by criterion' },
-    not_run: { type: 'array', items: { type: 'string' }, description: 'tests or commands you should have run but did not, with the reason; empty if none' },
+    not_run: { type: 'array', items: { type: 'string' }, description: 'tests or commands you should have run but did not, with the reason; empty if none. The full test suite is not your job: do not list it' },
     not_checked: { type: 'array', items: { type: 'string' }, description: 'criteria or behaviour you did not verify (for example: not looked at in a browser); empty if none' },
     red_until: { type: 'array', items: { type: 'object', properties: { file: { type: 'string' }, task: { type: 'string' }, why: { type: 'string' } }, required: ['file', 'task', 'why'] }, description: 'files whose tests or types must stay red until a LATER task of the spec is done' },
     out_of_scope: { type: 'array', items: { type: 'string' }, description: 'OUT-OF-SCOPE / SIGNATURE BREAK notes for the orchestrator' },
