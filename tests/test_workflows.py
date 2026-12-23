@@ -108,6 +108,11 @@ class WorkflowTest(unittest.TestCase):
         out = self.run_wf("wave.js", a, {"review:T-2": ["throw"], "review:T-2:retry": ["null"]})
         self.assertEqual({r["task"]: r["review"]["verdict"] for r in out["result"]}, {"T-1": "SKIPPED_LOW_RISK", "T-2": "NO_REVIEW"})
 
+    def test_pipeline_fixes_findings_of_an_approved_task(self):
+        found = {"verdict": "APPROVED", "report": "NaN stock", "counts": {"critical": 0, "high": 0, "medium": 1}}
+        out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]]), {"review:T-1": [found]})
+        self.assertEqual(sorted(c["label"] for c in out["calls"]), ["fix:T-1", "impl:T-1", "impl:T-2", "review:T-1", "review:T-1:again", "review:T-2"])
+
     def test_a_broken_pipeline_keeps_its_task_in_the_results(self):
         out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]]), {"review:T-1": [{"verdict": "REJECTED", "critical": None}]})
         self.assertEqual([(r["task"], r["failed"]) for r in out["result"]], [("T-1", True), ("T-2", False)])
