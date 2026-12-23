@@ -356,6 +356,108 @@ class SpecStateTest(unittest.TestCase):
         self.ss("wave-commit", "demo", "--fail", "T-3")
         self.assertEqual(self.state()["tasks"]["T-3"]["failures"], 2)
 
+    # ------------------------------------------------------------ wave-finish never discards work
+
+    def open_wave(self, shared=(), gates='gates=("test:true")'):
+        """Committed demo spec with wave 0 (T-1, src/types.ts) open. Returns the run dir."""
+        subprocess.run(["git", "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "config", "user.name", "t"], check=True)
+        self.make_spec()
+        init = Path(".claude/specs/demo/init.sh")
+        init.write_text(init.read_text() + f"\n{gates}\n")
+        self.ss("set", "demo", "parallel.shared_files", json.dumps(list(shared)))
+        Path("package.json").write_text('{"name": "x"}\n')
+        self.commit_all("spec")
+        self.ss("wave-start", "demo")
+        return Path(".claude/specs/demo/run")
+
+    def result(self, tid, files, **kw):
+        return {"task": tid, "failed": False, "committed": False, "branch": "", "worktree": str(self.root.resolve()),
+                "files_changed": files, "notes": f"{tid} done", **kw}
+
+    def write_types(self, root="."):
+        (Path(root) / "src").mkdir(exist_ok=True)
+        (Path(root) / "src/types.ts").write_text("export interface Greeting { text: string }\n")
+
+    def test_wave_finish_keeps_unowned_shared_file_edits_and_asks(self):
+        run = self.open_wave(shared=["package.json", "jest.setup.ts"])
+        self.write_types()
+        Path("package.json").write_text('{"name": "x", "fix": "finished work"}\n')
+        Path("jest.setup.ts").write_text("// new shared file\n")
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts", "package.json"])]))
+        r = self.ss("wave-finish", "demo", ok=False)
+        self.assertIn("finished work", Path("package.json").read_text())  # the edit is still in the tree
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("PROBLEMS", r.stdout)
+        self.assertIn("package.json (reported by T-1)", r.stdout)
+        self.assertIn("jest.setup.ts", r.stdout)
+        self.assertIn("--keep-shared", r.stdout)
+        self.assertNotIn("dispatch spec-debugger", r.stdout)  # a decision, not a bug
+        patch = (run / "wave-0-shared.patch").read_text()
+        self.assertIn("finished work", patch)
+        self.assertIn("new shared file", patch)
+        # one file is kept, the other reverted by hand; the decision survives a plain re-run
+        os.remove("jest.setup.ts")
+        self.ss("wave-finish", "demo", "--keep-shared", "package.json")
+        self.ss("wave-finish", "demo")
+        self.assertIn("finished work", Path("package.json").read_text())
+
+    def test_post_merge_output_is_not_a_foreign_edit(self):
+        run = self.open_wave(shared=["package-lock.json"])
+        self.ss("set", "demo", "parallel.post_merge_commands", '["echo lock > package-lock.json"]')
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo")
+        self.ss("wave-finish", "demo")  # the regenerated lock file must not be flagged on a re-run
+
+    def add_worktree(self, branch):
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        wt = Path(parent.name) / branch
+        subprocess.run(["git", "worktree", "add", "-q", "-b", branch, str(wt)], check=True)
+        return wt
+
+    def test_wave_finish_keeps_worktree_with_uncommitted_work(self):
+        run = self.open_wave()
+        wt = self.add_worktree("impl-T-1")
+        self.write_types(wt)
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"], branch="impl-T-1", worktree=str(wt))]))
+        r = self.ss("wave-finish", "demo", ok=False)
+        self.assertTrue((wt / "src/types.ts").exists())
+        self.assertIn(str(wt), r.stdout)
+        self.assertEqual(self.state()["tasks"]["T-1"]["status"], "in_progress")
+        self.assertIn("Greeting", (run / "wave-0-T-1.patch").read_text())
+        # committing it there and re-running finishes the task
+        subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "T-1"], check=True)
+        self.assertIn("merged: T-1", self.ss("wave-finish", "demo").stdout)
+        self.assertFalse(wt.exists())
+
+    def test_wave_finish_saves_stray_files_before_removing_a_worktree(self):
+        run = self.open_wave()
+        wt = self.add_worktree("impl-T-1")
+        self.write_types(wt)
+        subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "T-1"], check=True)
+        (wt / "scratch.txt").write_text("stray notes\n")
+        (run / "wave-0-results.json").write_text(json.dumps(
+            [self.result("T-1", ["src/types.ts"], committed=True, branch="impl-T-1", worktree=str(wt))]))
+        self.assertIn("wave-0-T-1.patch", self.ss("wave-finish", "demo").stdout)
+        self.assertIn("stray notes", (run / "wave-0-T-1.patch").read_text())
+        self.assertFalse(wt.exists())
+
+    def test_wave_rollback_saves_a_patch_first(self):
+        run = self.open_wave()
+        self.write_types()
+        Path("package.json").write_text('{"name": "edited"}\n')
+        out = self.ss("wave-rollback", "demo").stdout
+        self.assertFalse(Path("src/types.ts").exists())
+        patch = run / "wave-0-rollback.patch"
+        self.assertIn(str(patch), out)
+        subprocess.run(["git", "apply", str(patch)], check=True)  # everything comes back
+        self.assertIn("edited", Path("package.json").read_text())
+        self.assertIn("Greeting", Path("src/types.ts").read_text())
+
     # ------------------------------------------------------------ telemetry
 
     def test_tokens_add_records_dispatches_and_timing_reports_them(self):
