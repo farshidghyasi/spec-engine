@@ -10,4 +10,8 @@ Behaviour changes are marked **Changed behaviour**.
 - **Changed behaviour** `wave-finish` no longer deletes a worktree that holds uncommitted work, and no longer
   fails its task. It reports a PROBLEM; commit the work there and re-run. Stray files that no task reported
   are saved to `run/wave-N-T-x.patch` before a merged worktree is removed.
+- **Changed behaviour** `wave-commit` refuses unless the last `wave-finish` passed on exactly the present
+  files (specs excluded). `--force` overrides it and is logged as `wave_commit_forced`; giving tasks up after
+  a STOP is now `wave-commit --force --fail <ids>`. A wave opened with an older version needs one more
+  `wave-finish` before its commit.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.

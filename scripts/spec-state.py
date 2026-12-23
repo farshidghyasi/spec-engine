@@ -1161,7 +1161,7 @@ def cmd_wave_start(a) -> None:
     ex["current_batch"] = ids
     ex["pre_wave_sha"] = git("rev-parse", "HEAD")
     ex["finish_attempts"] = 0
-    ex["kept_shared"], ex["post_merge_outputs"] = [], {}
+    ex["kept_shared"], ex["post_merge_outputs"], ex["finish"] = [], {}, None
     tasks = state["tasks"]
     for tid in ids:
         tasks[tid]["status"] = "in_progress"
@@ -1210,6 +1210,7 @@ def cmd_wave_finish(a) -> None:
     rpath = Path(a.results) if a.results else run_dir(name) / f"wave-{w}-results.json"
     if not rpath.exists():
         die(f"missing {rpath}: save the Workflow result array there first")
+    ex["finish"] = None  # only a run that reaches the end without problems counts
     raw = json.loads(rpath.read_text())
     results = {r["task"]: r for r in (raw.get("results", raw) if isinstance(raw, dict) else raw) if isinstance(r, dict) and "task" in r}
     tasks = state["tasks"]
@@ -1250,7 +1251,7 @@ def cmd_wave_finish(a) -> None:
                 held.add(tid)
                 decisions.append(f"{tid}: uncommitted work in worktree {wt} ({', '.join(loose[:10])}); nothing was removed, "
                                  f"copy in {patch}.\n  Commit it there (git -C {wt} add ... && git -C {wt} commit) and re-run "
-                                 f"wave-finish, or give the task up with wave-commit --fail {tid}.")
+                                 f"wave-finish, or give the task up with wave-commit --force --fail {tid}.")
                 continue
             if saved:
                 notes.append(f"{tid}: stray files in its worktree saved to {patch}: {', '.join(loose[:10])}")
@@ -1319,6 +1320,7 @@ def cmd_wave_finish(a) -> None:
                             " (see tasks.<id>.wiring in state.json and the task's 'Wire into' line)")
     ex = state.setdefault("execution", {})
     ex["finish_attempts"] = int(ex.get("finish_attempts") or 0) + (1 if problems else 0)
+    ex["finish"] = {"ok": not problems and not decisions, "tree": snapshot_tree(), "at": now()}
     append_log(state, "wave_checked", wave=w, details=f"merged={merged} failed={len(failed)} problems={len(problems) + len(decisions)}")
     save_state(name, state)
 
@@ -1344,7 +1346,7 @@ def cmd_wave_finish(a) -> None:
               f"then re-run: spec-state wave-finish {name}")
     else:
         bad = wiring_fail or live
-        print(f"\nSTOP: 2 debugger attempts used. Commit what passes with: spec-state wave-commit {name} --fail {' '.join(bad)}"
+        print(f"\nSTOP: 2 debugger attempts used. Commit what passes with: spec-state wave-commit {name} --force --fail {' '.join(bad)}"
               f"\n      or undo the wave with: spec-state wave-rollback {name}\n{resume_hint(name)}")
     sys.exit(1)
 
@@ -1358,6 +1360,21 @@ def cmd_wave_commit(a) -> None:
     if not ids:
         die("no wave in progress")
     w = current_wave_index(state)
+    fin = ex.get("finish") or {}
+    why = ""
+    if not fin:
+        why = "wave-finish has not completed for this wave"
+    elif not fin.get("ok"):
+        why = "the last wave-finish reported problems"
+    else:
+        tree = snapshot_tree()
+        if tree != fin["tree"]:
+            files = git_run("diff-tree", "-r", "--name-only", fin["tree"], tree).stdout.split("\n")
+            why = "files changed after the last wave-finish: " + ", ".join(f for f in files[:15] if f)
+    if why and not a.force:
+        die(f"not committed: {why}.\n  Run: spec-state wave-finish {name}\n  To commit anyway: spec-state wave-commit {name} --force [--fail T-x ...]")
+    if why:
+        append_log(state, "wave_commit_forced", wave=w, details=why)
     tasks = state["tasks"]
     forced = set(a.fail or [])
     done, bad = [], []
@@ -1377,7 +1394,7 @@ def cmd_wave_commit(a) -> None:
         rewrite_task_field(name, tid, "Status", t["status"])
         append_log(state, "task_updated", task_id=tid, wave=w, details=f"status={t['status']} wired={t.get('wired')}")
     ex["current_batch"] = []
-    ex["pre_wave_sha"] = None
+    ex["pre_wave_sha"] = ex["finish"] = None
     ex["finish_attempts"] = 0
     append_log(state, "wave_completed", wave=w, details=f"completed={done} failed={bad}")
     save_state(name, state)
@@ -1426,7 +1443,7 @@ def cmd_wave_rollback(a) -> None:
     for tid in ids:
         state["tasks"][tid]["status"] = "pending"
         rewrite_task_field(name, tid, "Status", "pending")
-    ex["current_batch"], ex["pre_wave_sha"], ex["finish_attempts"] = [], None, 0
+    ex["current_batch"], ex["pre_wave_sha"], ex["finish_attempts"], ex["finish"] = [], None, 0, None
     append_log(state, "wave_rolled_back", wave=w, details=f"reset to {pre}")
     save_state(name, state)
     print(f"wave {w} rolled back to {pre}; tasks {', '.join(ids)} are pending")
@@ -2474,7 +2491,7 @@ def main(argv: list[str] | None = None) -> None:
     add("exec-end", cmd_exec_end, help="clear executing marker")
     p = add("wave-start", cmd_wave_start, help="open the next wave: dirty-tree guard, tasks in_progress, write run/wave-N-args.json"); p.add_argument("--no-parallel", action="store_true"); p.add_argument("--allow-dirty", action="store_true")
     p = add("wave-finish", cmd_wave_finish, help="merge worktrees, post-merge cmds, gates, wiring (idempotent; re-run after fixes)"); p.add_argument("--results", help="Workflow result JSON (default run/wave-N-results.json)"); p.add_argument("--keep-shared", nargs="*", metavar="FILE", help="accept these edits to parallel.shared_files that no task of the wave owns")
-    p = add("wave-commit", cmd_wave_commit, help="finalize the open wave and git commit it"); p.add_argument("--fail", nargs="*", help="task ids to mark failed (e.g. reviewer-rejected)")
+    p = add("wave-commit", cmd_wave_commit, help="finalize the open wave and git commit it"); p.add_argument("--fail", nargs="*", help="task ids to mark failed (e.g. reviewer-rejected)"); p.add_argument("--force", action="store_true", help="commit although the last wave-finish did not pass on this tree (logged)")
     add("wave-rollback", cmd_wave_rollback, help="reset to the pre-wave commit; batch tasks back to pending")
     add("timing", cmd_timing, help="time and tokens per phase, wave and agent")
     p = add("decide", cmd_decide, spec=False, help="change the decision log: add|import|approve|reject|withdraw|approve-all|supersede")

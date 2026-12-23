@@ -353,7 +353,7 @@ class SpecStateTest(unittest.TestCase):
         r = self.ss("wave-finish", "demo", ok=False)
         self.assertIn("wiring failed: T-3", r.stdout)
         self.assertIn("spec-debugger", r.stdout)
-        self.ss("wave-commit", "demo", "--fail", "T-3")
+        self.ss("wave-commit", "demo", "--force", "--fail", "T-3")
         self.assertEqual(self.state()["tasks"]["T-3"]["failures"], 2)
 
     # ------------------------------------------------------------ wave-finish never discards work
