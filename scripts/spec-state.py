@@ -665,6 +665,26 @@ def entry_point_hits(path: Path, names: list[str]) -> dict[str, list[str]]:
     return hits
 
 
+NEXT_ENTRY_RE = re.compile(
+    r"(^|/)app/(.+/)?(page|layout|template|default|loading|error|global-error|not-found|forbidden|unauthorized|route|sitemap|robots"
+    r"|manifest|icon|apple-icon|opengraph-image|twitter-image)\.(tsx?|jsx?|mjs)$"
+    r"|(^|/)pages/.+\.(tsx?|jsx?|mjs)$|(^|/)(middleware|proxy|instrumentation|instrumentation-client)\.(ts|js|mjs)$")
+
+
+def is_framework_entry(f: str, extra: list[str] | None = None) -> bool:
+    """Files a framework loads by path, so nothing imports them: Next.js routes (only when the nearest
+    package.json depends on next) and the project's own `parallel.entry_patterns` regexes."""
+    if any(re.search(rx, f) for rx in extra or []):
+        return True
+    if not NEXT_ENTRY_RE.search(f):
+        return False
+    for d in Path(f).parents:
+        pkg = d / "package.json"
+        if pkg.is_file():
+            return bool(re.search(r'"next"\s*:', pkg.read_text(errors="ignore")))
+    return False
+
+
 def is_test_path(p: Path) -> bool:
     s = str(p)
     return bool(re.search(r"(^|/)(tests?|__tests__|spec)(/|$)|\.(test|spec)\.[a-z]+$|_test\.(py|go)$|^test_.*\.py$", s))
@@ -728,15 +748,18 @@ def cmd_verify_wired(a) -> None:
                                 break
                     except OSError:
                         pass
-        wired = bool(hits)
+        # a task that only delivers entry files is wired by the framework; other modules still need a usage
+        entries = [f for f in t.get("files", []) if Path(f).is_file() and is_framework_entry(f, get_path(state, "parallel.entry_patterns"))]
+        wired = bool(hits) or bool(entries and not set(exports) - set(entries))
         if a.apply:
             t["wiring"] = {"pass": wired, "checked_at": now(), "exports": exports,
                            "usages": {k: v[:3] for k, v in hits.items()}}
         report.append(f"## {tid}: {'PASS' if wired else 'FAIL'}")
         report.append(f"- exports: {json.dumps(exports)}")
         report.append(f"- usages outside task/tests: {json.dumps(hits)}")
+        report += [f"- {f}: framework entry file, loaded by path" for f in entries]
         report.append("")
-        if not exports:
+        if not exports and not entries:
             report.append("- note: no exports detected in declared files; mark wired=n/a if this is config/infra")
         if a.apply:
             new = "yes" if wired else "pending"
@@ -744,7 +767,7 @@ def cmd_verify_wired(a) -> None:
                 t["wired"] = new
                 rewrite_task_field(name, tid, "Wired", new)
                 append_log(state, "wired_verified" if wired else "wired_downgraded", task_id=tid,
-                           details=f"{len(hits)} exports used" if wired else "0 usages found")
+                           details=(f"{len(hits)} exports used" if hits else "framework entry file") if wired else "0 usages found")
         if not wired:
             failed.append(tid)
     if a.apply:

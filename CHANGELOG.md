@@ -23,4 +23,7 @@ Behaviour changes are marked **Changed behaviour**.
   was already merged. The code stays in the working tree for the retry, with a copy in
   `run/wave-N-T-x.patch`, and does not block `wave-start` or `spec-loop.sh`. `--include-failed` commits it.
   New commands: `check-clean`, and `clear-failed <spec> T-x` for tasks that were skipped or split.
+- **Changed behaviour** `verify-wired` accepts Next.js entry files (pages, layouts, route handlers, middleware) as
+  wired when the nearest package.json depends on `next`. A task that also delivers other modules still needs
+  a usage of one of them. `parallel.entry_patterns` adds regexes for other frameworks.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.

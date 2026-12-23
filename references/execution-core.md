@@ -95,6 +95,9 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
   - *Uncommitted work in a worktree*: commit it there and re-run, or give the task up with
     `wave-commit --force --fail`.
 - `wave-rollback` saves everything it undoes to `run/wave-N-rollback.patch` (`git apply` restores it).
+- Next.js pages, layouts, route handlers and middleware count as wired: the framework loads them by path.
+  Other modules of the same task still need a usage. For another framework set regexes:
+  `$SS set <spec> parallel.entry_patterns '["^src/routes/.*\\.tsx$"]'`.
 - Config-only tasks with no exports: `$SS set-task <spec> T-X --wired n/a` with a logged reason, then re-run.
 - Several failing tasks: debuggers run one at a time (they share the working tree).
 
