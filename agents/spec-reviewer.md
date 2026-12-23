@@ -23,7 +23,9 @@ orchestrator writes it to `evidence/reviews/wave-N.md`.
 
 The orchestrator gives you: the wave's task blocks from tasks.md, `git diff <pre_wave_sha>..HEAD`,
 the wiring evidence (from `spec-state wave-finish`), tester handoffs in team mode, and design.md.
-If the changed file list is empty, return `review_skipped: no changed files in wave N` and stop.
+Texts may come as file paths: Read them. In a **task review** (one task, inside the wave workflow) wiring is not
+checked yet: skip the Wiring section, review only that task's diff, and use the list of sibling files for the
+cross-task section. If the changed file list is empty, return `review_skipped: no changed files in wave N` and stop.
 
 ## Checklist
 

@@ -74,8 +74,14 @@ in the wave add packages, install them all on the main branch first and commit.
 
 Read `${CLAUDE_PLUGIN_ROOT}/workflows/wave.js` and call the **Workflow** tool with `script` = that
 file's contents and `args` = the JSON object in `run/wave-N-args.json` (pass it as real JSON, not a
-string). One `spec-implementer` per task: tasks inside a group run in parallel in worktrees, groups in
-order, then `sequential` one at a time. Wait for the completion notification; do not poll.
+string). Each task runs through its own pipeline and waits for no other task of its group: `spec-implementer` ->
+`spec-reviewer` (that task's diff, read from `run/wave-N-T-X.diff`, plus the files its siblings change) ->
+on REJECTED or any critical, high or medium finding one `spec-debugger` and a second look. Low-risk tasks are not reviewed. Groups run in order,
+because they share files, then `sequential` one at a time. Wait for the completion notification; do not poll.
+
+Tasks of a group work in git worktrees. `$SS set <spec> parallel.isolation '"shared"'` lets them work in the main
+checkout instead: faster to set up, no merges, but one agent's half-finished file can break another
+agent's test run. Agents do not commit then; `wave-commit` does.
 
 Write the returned array to `run/wave-N-results.json` unchanged. Record each implementer's usage:
 `$SS tokens-add <spec> <tokens> --phase execute --agent spec-implementer --wave N --seconds <s>`.
@@ -128,10 +134,14 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
 
 ## Step 4: Review and commit
 
-1. Read `${CLAUDE_PLUGIN_ROOT}/workflows/verify.js` and call **Workflow** with `args` =
-   `{ spec, wave, ids, tasks: { id: { block, handoff, risk } }, diff: <git diff <pre_wave_sha>>,
-   wiringEvidence: <the wiring section of wave-finish's output>, design: <design.md>, team: <true in /spec-team>,
-   runDir: <from the args file> }`
+The task reviews of step 2 are in `evidence/reviews/wave-N-tasks.md`; `wave-finish` writes that file and prints the
+verdicts. A task that is still REJECTED: debugger once, then `--fail` it. `NO_REVIEW`: nobody reviewed it; review it
+yourself. CRITICAL findings are in `review.critical` of the results file; item 2 applies to them too.
+
+1. Only if the wave has a `high` risk task or you run `/spec-team` (otherwise go to item 2):
+   read `${CLAUDE_PLUGIN_ROOT}/workflows/verify.js` and call **Workflow** with `args` =
+   `{ spec, wave, ids, tasks: { id: { block, handoff, risk } }, diffPath: <output of $SS task-diff <spec>>, taskReviews: true,
+   wiringEvidence: <the wiring section of wave-finish's output>, team: <true in /spec-team>, designPath, root, runDir: <from the args file> }`
    (`block` from the args file, `pre_wave_sha` from `$SS get <spec> execution.pre_wave_sha`).
    Review depth follows each task's story risk: `high` deep, `normal` standard, `low` neither tester
    nor reviewer (a wave of only low-risk tasks skips the review). Team mode runs one `spec-tester` per

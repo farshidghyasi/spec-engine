@@ -5,7 +5,9 @@ export const meta = {
 }
 
 // args: { spec, wave, tasks: { [id]: { block, handoff, risk } }, ids: [taskId], diff, wiringEvidence, design, team: boolean,
-//         runDir: absolute path of the spec's run/ folder }
+//         runDir: absolute path of the spec's run/ folder, root: main checkout,
+//         diffPath, designPath: files to read instead of the texts diff and design,
+//         taskReviews: true when wave.js already reviewed each task; then only a wave with high-risk stories is reviewed here }
 // risk (from the story tiers): high -> deep review; normal -> normal review; low -> no tester, no reviewer
 // (gates, test-lint and wiring in wave-finish already cover it).
 
@@ -60,6 +62,7 @@ let tests = []
 if (args.team && reviewed.length) {
   tests = await parallel(reviewed.map(id => () => untilReported([
     `# Spec ${args.spec}, wave ${args.wave}: verify ${id}`,
+    args.root ? `Work in the checkout ${args.root}; you may start in another folder, so use absolute paths.` : '',
     '## Task', args.tasks[id].block,
     '## Implementer handoff', args.tasks[id].handoff || '(none)',
     '## Wiring evidence from spec-state', args.wiringEvidence,
@@ -67,6 +70,11 @@ if (args.team && reviewed.length) {
   ].join('\n\n'), { label: `test:${id}`, phase: 'Test', agentType: 'spec-engine:spec-tester', schema: TEST })
     .then(r => r ? { ...r, task: id } : { task: id, verdict: 'NO_REPORT', evidence: '', failures: [`tester stopped twice without a report; partial results: ${partialFile(`test:${id}`)}`] })))
   log(`tests: ${tests.filter(t => t.verdict === 'VERIFIED').length}/${reviewed.length} verified`)
+}
+
+if (args.taskReviews && reviewed.length && !deep.length) {
+  log('every task was reviewed in wave.js and none is high risk: no wave review')
+  return { tests, review: null }
 }
 
 if (!reviewed.length) {
@@ -83,8 +91,9 @@ const review = await agent([
   '## Tasks in this wave', args.ids.map(id => `${args.tasks[id].block}\n- **Risk**: ${riskOf(id)}`).join('\n\n'),
   '## Wiring evidence', args.wiringEvidence,
   tests.length ? `## Tester results\n${JSON.stringify(tests, null, 2)}` : '',
-  '## design.md', args.design,
-  '## Diff for the wave', args.diff,
+  args.designPath ? `## design.md: Read ${args.designPath}` : `## design.md\n\n${args.design}`,
+  args.diffPath ? `## Diff for the wave: Read ${args.diffPath}` : `## Diff for the wave\n\n${args.diff}`,
+  args.taskReviews ? 'Each task was already reviewed on its own. Concentrate on the high-risk stories and on what only shows across tasks.' : '',
   'Run the full checklist (wiring, security, quality, architecture, cross-task). Return the structured result; `report` must be the complete markdown report.',
 ].join('\n\n'), { label: `review:wave-${args.wave}`, phase: 'Review', agentType: 'spec-engine:spec-reviewer', schema: REVIEW })
 

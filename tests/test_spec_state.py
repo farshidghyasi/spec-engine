@@ -1184,5 +1184,37 @@ jobs:
             self.assertIn("GATES FAILED", out)
 
 
+    # ------------------------------------------------------------ one pipeline per task
+
+    def test_task_diff_writes_only_the_tasks_change(self):
+        run = self.open_wave()
+        wargs = json.loads((run / "wave-0-args.json").read_text())
+        self.assertEqual(wargs["root"], str(self.root.resolve()))
+        self.assertEqual(wargs["isolation"], "worktree")
+        self.assertIn("spec-state.py", wargs["cli"])
+        self.write_types()
+        Path("sibling.ts").write_text("other task\n")
+        out = self.ss("task-diff", "demo", "T-1").stdout.strip()  # shared checkout: only files of the task
+        self.assertEqual(out, str((run / "wave-0-T-1.diff").resolve()))
+        self.assertIn("Greeting", Path(out).read_text())
+        self.assertNotIn("other task", Path(out).read_text())
+        self.ss("task-diff", "demo", "T-1", "--files", "sibling.ts")
+        self.assertIn("other task", Path(out).read_text())
+        wt = self.add_worktree("impl-T-1")
+        (wt / "extra.ts").write_text("undeclared\n")  # own worktree: everything in it
+        self.ss("task-diff", "demo", "T-1", "--checkout", str(wt))
+        self.assertIn("undeclared", Path(out).read_text())
+        self.assertNotIn("Greeting", Path(out).read_text())
+        self.assertEqual([p.name for p in run.glob("*.diff")], ["wave-0-T-1.diff"])
+
+    def test_wave_finish_stores_task_reviews_and_names_rejections(self):
+        run = self.open_wave()
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"],
+            review={"verdict": "REJECTED", "report": "## T-1\nleaks data", "critical": [], "counts": {"critical": 0, "high": 1, "medium": 0}})]))
+        self.assertIn("REVIEW: T-1 REJECTED", self.ss("wave-finish", "demo").stdout)
+        self.assertIn("leaks data", Path(".claude/specs/demo/evidence/reviews/wave-0-tasks.md").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
