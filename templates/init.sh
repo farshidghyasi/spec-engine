@@ -20,6 +20,24 @@
 # Without gates wave-finish reports a PROBLEM. To work without them on purpose, give the reason:
 # gates_off="documentation only"
 #
+# TEST FILES IN GROUPS (recommended when the test gate takes longer than a minute)
+# With test_files_cmd every wave runs only the tests related to its change (changed test files and those that
+# name a changed file), in groups at the same time. The "test" gate waits for the last wave, where everything runs.
+# Files that fail run once more alone; what passes then is reported as UNSTABLE, never as a pass.
+# test_files_cmd="npx vitest run"          # gets the test files as arguments
+# test_groups=8                            # default: half the CPU cores, at most 8
+# test_setup='createdb -T app_clean "$SPEC_TEST_DB" && export TEST_DATABASE_URL="postgresql:///$SPEC_TEST_DB"'
+# test_teardown='dropdb --if-exists "$SPEC_TEST_DB"'
+# test_alone='performance|benchmark'       # regex: run after the groups, not next to them
+# test_ignore='^e2e/'                      # regex: never run by this (browser tests)
+# test_always='^tests/architecture/'       # regex: run in every wave
+# last_gates="test build e2e"              # gates that wait for the last wave (default with test_files_cmd: test)
+#
+# OWN WORKSPACE PER SPEC (spec-state workspace <spec>)
+# migrations="drizzle"                     # folder with numbered migrations: reserves the next free number
+# workspace_copy=".env.local"              # files git does not carry over
+# workspace_setup="npm ci"
+#
 # Legacy single variables are still accepted: lint_cmd, typecheck_cmd, test_cmd, integration_cmd
 
 # ==============================================================================

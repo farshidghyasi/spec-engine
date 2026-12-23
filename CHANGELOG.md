@@ -9,6 +9,18 @@ Behaviour changes are marked **Changed behaviour**.
 - **Changed behaviour** test-lint `depends-on-existing-rows` also looks at the test helpers a test imports directly.
 - **Changed behaviour** test-lint `server-import-in-client` ignores type-only imports and stops at `"use server"` modules.
   The local 3.1.1 had this fix; 3.2.0 was released without it.
+- `wave-close` closes a wave in one command: results (straight from the Workflow tool's output file), `wave-finish`, commit,
+  next `wave-start`, at most 20 lines. It stops for problems, open reviews and high-risk waves.
+- Related tests: with `test_files_cmd` in `init.sh` each wave runs only the tests related to its change, in groups with a
+  database each. **The full `test` gate then waits for the last wave.** Files that pass only when run alone are reported as
+  UNSTABLE: not a pass, but no reason to stop the wave. Without `test_files_cmd` nothing changes. New command `run-tests`.
+- `known-red`: files whose tests or types stay red until a later task. `complete` refuses while one is listed.
+- `workspace`: own worktree, branch, database prefix and reserved migration number per spec.
+- `.claude/specs/rules.md` and `<spec>/rules.md` go into every wave prompt, and so do the review findings of earlier waves.
+- **Changed behaviour** LOW review findings are fixed too, without a second look. This costs one more agent for such a task.
+- `**Review**: light` in a task skips its reviewer. Only the owner sets it; high-risk tasks are always reviewed.
+- Implementers report what they did not run and did not check; `wave-finish` shows it.
+- **Changed behaviour** In headless runs the tokens of implementers are no longer counted twice.
 - **Changed behaviour** `init` accepts an existing folder that holds no spec file yet, for example only `run/`.
 
 - **Changed behaviour** Gates run at the same time (`gates_serial=1` in `init.sh` for the old order), and a gate

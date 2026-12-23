@@ -113,6 +113,29 @@ class WorkflowTest(unittest.TestCase):
         out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]]), {"review:T-1": [found]})
         self.assertEqual(sorted(c["label"] for c in out["calls"]), ["fix:T-1", "impl:T-1", "impl:T-2", "review:T-1", "review:T-1:again", "review:T-2"])
 
+    def test_low_findings_are_fixed_without_a_second_look(self):
+        low = {"verdict": "APPROVED", "findings": [{"severity": "LOW", "title": "t", "where": "w", "fix": "f"}]}
+        out = self.run_wf("wave.js", self.pipeline_args([["T-1"]]), {"review:T-1": [low]})
+        self.assertEqual([c["label"] for c in out["calls"]], ["impl:T-1", "review:T-1", "fix:T-1"])
+
+    def test_light_review_only_where_the_task_says_so_and_never_for_high_risk(self):
+        args = self.pipeline_args([["T-1", "T-2", "T-3"]])
+        for t in ("T-1", "T-2"):
+            args["tasks"][t]["block"] += "\n- **Review**: light\n"
+        args["tasks"]["T-2"]["risk"] = "high"
+        out = self.run_wf("wave.js", args)
+        self.assertEqual(sorted(c["label"] for c in out["calls"] if c["label"].startswith("review")), ["review:T-2", "review:T-3"])
+        self.assertEqual(out["result"][0]["review"]["verdict"], "SKIPPED_LIGHT")
+
+    def test_rules_reach_every_prompt_and_news_the_implementer(self):
+        args = {**self.pipeline_args([["T-1"]]), "rules": "- MONEY-IS-CENTS", "news": "- ERRORS-SWALLOWED"}
+        rejected = {"verdict": "REJECTED", "counts": {"critical": 0, "high": 1, "medium": 0}}
+        out = self.run_wf("wave.js", args, {"review:T-1": [rejected]})
+        self.assertEqual(len(out["calls"]), 4)
+        for c in out["calls"]:
+            self.assertIn("MONEY-IS-CENTS", c["prompt"], c["label"])
+        self.assertIn("ERRORS-SWALLOWED", out["calls"][0]["prompt"])
+
     def test_a_broken_pipeline_keeps_its_task_in_the_results(self):
         out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]]), {"review:T-1": [{"verdict": "REJECTED", "critical": None}]})
         self.assertEqual([(r["task"], r["failed"]) for r in out["result"]], [("T-1", True), ("T-2", False)])

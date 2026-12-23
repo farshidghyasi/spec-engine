@@ -1319,5 +1319,229 @@ jobs:
         self.assertIn("T-1 needed no change: already there", out)
 
 
+    RUNNER = """import os, pathlib, sys
+bad = 0
+for f in sys.argv[1:]:
+    text = pathlib.Path(f).read_text()
+    with open('.git/runs', 'a') as fh: fh.write(f"{os.environ['SPEC_TEST_DB']} {f}\\n")
+    if 'RED' in text or ('CROWD' in text and len(sys.argv) > 2):
+        bad = 1
+        if 'QUIET' not in text: print('FAIL', f)
+sys.exit(bad)
+"""
+
+    def groups_spec(self, extra="", groups=2):
+        """Wave 0 open; tests/ has files that name src/types.ts and one that does not."""
+        run = self.open_wave(gates=f"""gates=("lint:true" "test:touch .git/full-suite")
+test_files_cmd="python3 .git/runner.py"
+test_groups={groups}
+test_setup='echo "+ $SPEC_TEST_DB" >> .git/dbs'
+test_teardown='echo "- $SPEC_TEST_DB" >> .git/dbs'
+{extra}""")
+        Path(".git/runner.py").write_text(self.RUNNER)
+        Path("tests").mkdir()
+        Path("tests/other.test.ts").write_text("import x from '../src/other'\n")
+        Path("tests/a.test.ts").write_text("import { G } from '../src/types'\n")
+        Path("tests/b.test.ts").write_text("import { G } from '@/types'\n")
+        Path("tests/typeset.test.ts").write_text("import { G } from '@/types-old'\n")
+        self.commit_all("tests")
+        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.ss("set", "demo", "execution.pre_wave_sha", head)
+        self.write_types()
+        self.results = run / "wave-0-results.json"
+        ok = {"verdict": "APPROVED", "report": "fine", "critical": [], "findings": [], "counts": {}}
+        self.results.write_text(json.dumps([self.result("T-1", ["src/types.ts"], review=ok)]))
+        return run
+
+    def test_related_tests_run_in_groups_with_their_own_database(self):
+        self.groups_spec()
+        self.assertEqual(self.ss("run-tests", "demo", "--list").stdout.split(), ["tests/a.test.ts", "tests/b.test.ts"])
+        out = self.ss("wave-finish", "demo").stdout
+        self.assertIn("test: deferred to the last wave", out)
+        self.assertIn("tests: PASS", out)
+        self.assertFalse(Path(".git/full-suite").exists())
+        runs = [x.split() for x in Path(".git/runs").read_text().splitlines()]
+        self.assertEqual(sorted(f for _, f in runs), ["tests/a.test.ts", "tests/b.test.ts"])
+        self.assertEqual(len({db for db, _ in runs}), 2)
+        dbs = Path(".git/dbs").read_text().splitlines()
+        self.assertEqual(sorted(x[2:] for x in dbs if x[0] == "+"), sorted(x[2:] for x in dbs if x[0] == "-"))
+        self.ss("run-gates", "demo")  # asked for by hand: nothing is deferred
+        self.assertTrue(Path(".git/full-suite").exists())
+
+    def test_the_last_wave_runs_everything(self):
+        self.groups_spec()
+        for t in ("T-2", "T-3"):
+            self.ss("set-task", "demo", t, "--status", "completed", "--wired", "yes")
+        for t in self.state()["tasks"]:
+            if t != "T-1":
+                self.ss("set-task", "demo", t, "--status", "completed", "--wired", "yes")
+        self.assertNotIn("deferred", self.ss("wave-finish", "demo").stdout)
+        self.assertTrue(Path(".git/full-suite").exists())
+
+    def test_unstable_tests_are_never_a_pass_and_real_failures_stay(self):
+        self.groups_spec(groups=1)
+        a, b = Path("tests/a.test.ts"), Path("tests/b.test.ts")
+        clean = a.read_text()
+        a.write_text(clean + "// CROWD\n")
+        r = self.ss("run-tests", "demo")
+        self.assertIn("tests: UNSTABLE", r.stdout)
+        out = self.ss("wave-finish", "demo").stdout
+        self.assertIn("tests: UNSTABLE, not a clean pass (tests/a.test.ts)", out)
+        self.assertNotIn("tests: PASS", out)
+        self.assertIn("UNSTABLE", self.ss("wave-finish", "demo").stdout)  # not remembered as passed
+        # one file fails by chance and names itself, the other really fails without naming itself
+        b.write_text(b.read_text() + "// RED QUIET\n")
+        r = self.ss("run-tests", "demo", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAILED: tests/b.test.ts", r.stdout)
+
+    def test_failed_test_setup_is_a_failure(self):
+        self.groups_spec(extra="test_setup='false'")
+        r = self.ss("run-tests", "demo", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("test_setup failed", r.stdout)
+        self.assertFalse(Path(".git/runs").exists())
+
+    def test_known_red_is_left_out_until_its_task(self):
+        self.groups_spec()
+        a = Path("tests/a.test.ts")
+        a.write_text(a.read_text() + "// RED\n")
+        self.assertIn("gates failed", self.ss("wave-finish", "demo", ok=False).stdout)
+        for bad in (["--task", "T-1", "--why", "x"], ["--task", "T-99", "--why", "x"], ["--task", "T-2"]):
+            self.assertEqual(self.ss("known-red", "demo", "--add", str(a), *bad, ok=False).returncode, 1, bad)
+        self.ss("known-red", "demo", "--add", str(a), "--task", "T-2", "--why", "needs greet")
+        self.ss("wave-finish", "demo")
+        self.assertNotIn(str(a), Path(".git/runs").read_text().splitlines()[-1])
+        self.ss("wave-commit", "demo", "--include", str(a))
+        self.ss("wave-start", "demo")  # T-2 is in this wave: the file must be green now
+        self.assertIn(str(a), self.ss("run-tests", "demo", "--files", str(a), "--list").stdout)
+        Path("src/service.ts").write_text("export const greet = 1\n")
+        a.write_text("import { greet } from '../src/service'\n// RED\n")
+        init = Path(".claude/specs/demo/init.sh")
+        init.write_text(init.read_text() + '\ngates=("lint:true")\n')  # without a full "test" gate the last wave runs all files
+        r = self.ss("run-gates", "demo", "--defer", ok=False)
+        self.assertIn("tests: FAIL", r.stdout)
+        self.ss("set", "demo", "execution.current_batch", "[]")
+        for t in self.state()["tasks"]:
+            self.ss("set-task", "demo", t, "--status", "completed", "--wired", "yes")
+        r = self.ss("complete", "demo", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("still red on purpose: tests/a.test.ts", r.stdout)
+
+    def test_known_red_covers_type_errors_of_that_file_only(self):
+        self.groups_spec()
+        Path("src/caller.ts").write_text("greet(1)\n")
+        init = Path(".claude/specs/demo/init.sh")
+        init.write_text(init.read_text() + '\ngates=("types:cat .git/tsc; false")\ntest_files_cmd=""\n')
+        self.ss("known-red", "demo", "--add", "src/caller.ts", "--task", "T-2", "--why", "signature changes")
+        Path(".git/tsc").write_text("src/caller.ts(1,2): error TS2554: Expected 2\nnpm error code 2\n")
+        self.assertIn("types: PASS (2 errors, all in files that are red on purpose)", self.ss("run-gates", "demo").stdout)
+        Path(".git/tsc").write_text("src/caller.ts(1,2): error TS2554: Expected 2\nsrc/new.ts(1,2): error TS1\n")
+        self.assertIn("types: FAIL", self.ss("run-gates", "demo", "--no-cache", ok=False).stdout)
+
+    def workflow_output(self, **review):
+        """What the Workflow tool leaves on disk, with the review of T-1 changed."""
+        res = json.loads(self.results.read_text())
+        res[0]["review"].update(review)
+        out = Path(".git/wf.output")
+        out.write_text(json.dumps({"summary": "s", "result": res, "totalTokens": 1234}))
+        self.results.unlink()
+        return str(out)
+
+    def test_wave_close_commits_and_opens_the_next_wave(self):
+        run = self.groups_spec()
+        out = self.workflow_output()
+        r = self.ss("wave-close", "demo", "--results", out)
+        self.assertLessEqual(len(r.stdout.splitlines()), 20)
+        self.assertIn("wave 0", r.stdout.splitlines()[0])
+        self.assertIn("wave 1:", r.stdout)
+        st = self.state()
+        self.assertEqual(st["tasks"]["T-1"]["status"], "completed")
+        self.assertEqual(st["execution"]["current_batch"], ["T-2", "T-3"])
+        self.assertEqual(st["execution"]["total_tokens"], 1234)
+        self.assertTrue((run / "wave-1-args.json").exists())
+
+    def test_wave_close_stops_on_problems_and_open_reviews(self):
+        self.groups_spec()
+        head = lambda: subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+        before = head()
+        out = self.workflow_output(verdict="REJECTED")
+        r = self.ss("wave-close", "demo", "--results", out, ok=False)
+        self.assertEqual((r.returncode, head()), (2, before))
+        self.assertIn("T-1 REJECTED", r.stdout)
+        a = Path("tests/a.test.ts")
+        clean = a.read_text()
+        a.write_text(clean + "// RED\n")
+        r = self.ss("wave-close", "demo", "--reviewed", ok=False)
+        self.assertEqual((r.returncode, head()), (1, before))
+        self.assertIn("NEXT:", r.stdout)
+        self.assertLessEqual(len(r.stdout.splitlines()), 20)
+        a.write_text(clean)
+        self.ss("wave-close", "demo", "--reviewed", "--no-start")
+        self.assertNotEqual(head(), before)
+        self.assertEqual(self.state()["execution"]["current_batch"], [])
+        self.assertEqual(self.state()["execution"]["total_tokens"], 1234)  # booked once
+
+    def test_wave_close_keeps_the_wave_review_for_high_risk(self):
+        self.groups_spec()
+        self.ss("set", "demo", "tasks.T-1.risk", "high")
+        r = self.ss("wave-close", "demo", ok=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("High risk needs the wave review: T-1", r.stdout)
+        res = json.loads(self.results.read_text())
+        del res[0]["review"]
+        self.results.write_text(json.dumps(res))
+        self.assertIn("T-1 NO_REVIEW", self.ss("wave-close", "demo", ok=False).stdout)
+
+    def test_rules_and_review_findings_reach_the_next_wave(self):
+        run = self.groups_spec()
+        Path(".claude/specs/rules.md").write_text("- Money is cents.\n")
+        Path(".claude/specs/demo/rules.md").write_text("- Only shadcn parts.\n")
+        find = [{"severity": "HIGH", "title": "errors swallowed", "where": "a", "fix": "b"}, {"severity": "HIGH", "title": "Errors  swallowed", "where": "c", "fix": "d"},
+                {"severity": "LOW", "title": "naming", "where": "a", "fix": "b"}]
+        self.ss("wave-close", "demo", "--results", self.workflow_output(findings=find))
+        args = json.loads((run / "wave-1-args.json").read_text())
+        self.assertEqual(args["news"], "- [HIGH] errors swallowed")
+        for part in ("Money is cents", "Only shadcn parts", "run-tests demo --files"):
+            self.assertIn(part, args["rules"])
+
+    def test_finish_shows_what_was_not_run_or_checked(self):
+        self.groups_spec()
+        res = json.loads(self.results.read_text())
+        res[0].update(not_run=["e2e: no browser"], not_checked=["390 px layout"], red_until=[{"file": "tests/a.test.ts", "task": "T-2", "why": "greet"}])
+        self.results.write_text(json.dumps(res))
+        out = self.ss("wave-finish", "demo").stdout
+        self.assertIn("not run T-1: e2e: no browser", out)
+        self.assertIn("not checked T-1: 390 px layout", out)
+        self.assertIn("known-red demo --add tests/a.test.ts --task T-2", out)
+
+    def test_workspaces_do_not_share_branch_database_or_migration(self):
+        self.open_wave()
+        self.ss("wave-rollback", "demo")
+        Path("drizzle").mkdir()
+        Path("drizzle/0041_x.sql").write_text("select 1;\n")
+        Path(".env.local").write_text("A=1\n")
+        Path(".gitignore").write_text(".env.local\n")
+        for n in ("one", "two"):
+            self.ss("init", n)
+            init = Path(f".claude/specs/{n}/init.sh")
+            init.write_text(init.read_text() + '\nmigrations=drizzle\nworkspace_copy=".env.local"\nworkspace_setup="touch ready"\n')
+        self.commit_all("specs")
+        Path(".claude/specs/one/design.md").write_text("not committed yet\n")
+        got = {}
+        for n in ("one", "two"):
+            d = Path(tempfile.mkdtemp()) / n
+            self.addCleanup(shutil.rmtree, d.parent, True)
+            self.ss("workspace", n, "--dir", str(d))
+            got[n] = json.loads((d / f".claude/specs/{n}/state.json").read_text())["execution"]["workspace"]
+            self.assertTrue((d / "ready").exists() and (d / ".env.local").exists())
+        self.assertEqual([got[n]["migration"] for n in got], ["0042", "0043"])
+        self.assertEqual([got[n]["branch"] for n in got], ["spec/one", "spec/two"])
+        self.assertEqual([got[n]["db_prefix"] for n in got], ["one_", "two_"])
+        self.assertEqual((Path(got["one"]["path"]) / ".claude/specs/one/design.md").read_text(), "not committed yet\n")
+        self.assertEqual(self.ss("workspace", "one", ok=False).returncode, 1)
+        self.assertIn("migration 0043", self.ss("workspace", "--list").stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

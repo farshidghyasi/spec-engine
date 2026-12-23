@@ -25,11 +25,14 @@ const RESULT = {
     wiring_evidence: { type: 'string', description: 'grep command and output that shows the import chain, or why n/a' },
     not_created: { type: 'array', items: { type: 'object', properties: { file: { type: 'string' }, why: { type: 'string' } }, required: ['file', 'why'] }, description: 'files the task declares that you rightly did not create' },
     no_change: { type: 'string', description: 'only if the code already meets every criterion and you changed nothing: the proof, criterion by criterion' },
+    not_run: { type: 'array', items: { type: 'string' }, description: 'tests or commands you should have run but did not, with the reason; empty if none. The full test suite is not your job: do not list it' },
+    not_checked: { type: 'array', items: { type: 'string' }, description: 'criteria or behaviour you did not verify (for example: not looked at in a browser); empty if none' },
+    red_until: { type: 'array', items: { type: 'object', properties: { file: { type: 'string' }, task: { type: 'string' }, why: { type: 'string' } }, required: ['file', 'task', 'why'] }, description: 'files whose tests or types must stay red until a LATER task of the spec is done' },
     out_of_scope: { type: 'array', items: { type: 'string' }, description: 'OUT-OF-SCOPE / SIGNATURE BREAK notes for the orchestrator' },
     incomplete: { type: 'boolean', description: 'true if you ran out of turns; what is left is in the partial file' },
     notes: { type: 'string', description: 'first line: one-line summary of what was delivered (path and symbol); later waves see it' },
   },
-  required: ['task', 'failed', 'committed', 'files_changed'],
+  required: ['task', 'failed', 'committed', 'files_changed', 'not_run', 'not_checked'],
 }
 
 const REVIEW = {
@@ -39,14 +42,17 @@ const REVIEW = {
     report: { type: 'string', description: 'findings with severity, file:line and fix; one line if there are none' },
     critical: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, file: { type: 'string' }, fix: { type: 'string' } }, required: ['title', 'file', 'fix'] } },
     counts: { type: 'object', properties: { critical: { type: 'integer' }, high: { type: 'integer' }, medium: { type: 'integer' } }, required: ['critical', 'high', 'medium'] },
+    findings: { type: 'array', description: 'every finding, also LOW ones; empty if none', items: { type: 'object', properties: { severity: { type: 'string', enum: ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] }, title: { type: 'string', description: 'the fault in general words, so that it helps with other tasks too' }, where: { type: 'string' }, fix: { type: 'string' } }, required: ['severity', 'title', 'where', 'fix'] } },
   },
-  required: ['verdict', 'report', 'critical', 'counts'],
+  required: ['verdict', 'report', 'critical', 'counts', 'findings'],
 }
 
 const shared = args.isolation === 'shared'
 const ids = [...args.groups.flat(), ...(args.sequential || [])]
 const diffFile = id => `${args.runDir}/wave-${args.wave}-${id}.diff`
 const where = args.root ? `The project's main checkout is ${args.root}. You may start in another folder: check with pwd first and use absolute paths.` : ''
+
+const rules = args.rules ? `\n## Rules of this project (they win over the task text)\n${args.rules}` : ''
 
 function implPrompt(id, isParallel) {
   const t = args.tasks[id]
@@ -57,6 +63,7 @@ function implPrompt(id, isParallel) {
       : `${where} Work in that checkout.`),
     '', '## State summary', args.summary,
     '', '## Your task (the only one you implement)', t.block,
+    rules,
     '', '## File boundaries',
     `You MUST only create or modify these files: ${t.files.join(', ')}.`,
     isParallel
@@ -65,6 +72,7 @@ function implPrompt(id, isParallel) {
     `Wire into: ${t.wireInto || 'n/a'}`,
     '', '## Import manifest (use EXACTLY these names and paths)', args.manifest || '(no completed tasks yet)',
     args.lessons ? `\n## Lessons from past specs\n${args.lessons}` : '',
+    args.news ? `\n## Found by reviewers in earlier waves; do not repeat\n${args.news}` : '',
     args.fullSpec ? `\n## Full spec context\n${args.fullSpec}` : '',
     '', '## When done',
     '1. Run the tests you wrote and paste the summary line in tests_run.',
@@ -117,14 +125,14 @@ async function reviewTask(id, r, earlier) {
     `# Spec ${args.spec}, wave ${args.wave}: review task ${id}${earlier ? ' again after a fix' : ''}`,
     `${where} The code of this task is in ${checkout(r)}; read files there, by absolute path.`,
     `Depth: ${args.tasks[id].risk === 'high' ? 'DEEP (money, auth, personal data or integrations): read every changed line, trace data flow and authorization.' : 'normal.'}`,
-    '## Task', args.tasks[id].block,
+    '## Task', args.tasks[id].block, rules,
     `## Diff of this task (a file, Read it): ${diffFile(id)}`,
     `If it is missing or empty, read the changed files instead: ${(r.files_changed || []).join(', ')}`,
     `## Design (a file, Read only the sections this task needs): ${args.designPath}`,
     '## Files the other tasks of this wave change', ids.filter(x => x !== id).map(x => `${x}: ${args.tasks[x].files.join(', ')}`).join('\n') || '(none)',
     'Look for cross-task mistakes: a signature, name or type that a sibling defines or uses differently. Those files may not be finished; report a mismatch you can see, not missing code.',
     r.no_change ? 'The implementer changed NOTHING and says the code already meets the criteria. Check each criterion in the code yourself; REJECT if one is not met.' : '',
-    '## Implementer report', JSON.stringify({ no_change: r.no_change, not_created: r.not_created, tests_run: r.tests_run, wiring_evidence: r.wiring_evidence, out_of_scope: r.out_of_scope, notes: r.notes }),
+    '## Implementer report', JSON.stringify({ not_run: r.not_run, not_checked: r.not_checked, no_change: r.no_change, not_created: r.not_created, tests_run: r.tests_run, wiring_evidence: r.wiring_evidence, out_of_scope: r.out_of_scope, notes: r.notes }),
     earlier ? `## Findings of the first review: check that each is fixed and that the fix broke nothing\n${earlier.report}` : '',
     'Wiring is checked by spec-state after the merge; do not reject for missing wiring evidence. REJECT only for what must be fixed before the commit.',
   ].join('\n\n')
@@ -138,9 +146,9 @@ function fixTask(id, r, review, isParallel) {
   return untilReported([
     `# Spec ${args.spec}, wave ${args.wave}: fix the review findings of ${id}`,
     `${where} The code of this task is in ${checkout(r)}. Work only there: absolute paths, and \`git -C ${checkout(r)}\`.`,
-    '## Task', args.tasks[id].block,
-    '## Findings', review.report, review.critical.length ? JSON.stringify(review.critical, null, 2) : '',
-    `Fix these findings and nothing else. You may change: ${[...new Set([...args.tasks[id].files, ...(r.files_changed || [])])].join(', ')}. Run the task's tests. If a finding is wrong, say why in notes.`,
+    '## Task', args.tasks[id].block, rules,
+    '## Findings', review.report, (review.findings || []).length ? JSON.stringify(review.findings, null, 1) : '', review.critical.length ? JSON.stringify(review.critical, null, 2) : '',
+    `Fix all of these findings, LOW ones too, and nothing else. You may change: ${[...new Set([...args.tasks[id].files, ...(r.files_changed || [])])].join(', ')}. Run the task's tests. If a finding is wrong, say why in notes.`,
     isParallel && shared ? 'Do NOT commit, stage, stash or switch branches.' : `Commit there: git -C ${checkout(r)} commit.`,
     `Then update the diff: ${saveDiff(id, r)}`,
   ].join('\n\n'), { label: `fix:${id}`, phase: 'Fix', agentType: 'spec-engine:spec-debugger', schema: RESULT })
@@ -151,15 +159,22 @@ async function runTask(id, isParallel) {
   const r = await implement(id, isParallel)
   if (r.failed || !args.pre) return r
   if (args.tasks[id].risk === 'low') return { ...r, review: { verdict: 'SKIPPED_LOW_RISK', report: 'low risk: gates, test-lint and wiring only', critical: [], counts: { critical: 0, high: 0, medium: 0 } } }
+  // only the owner may mark a task light; high risk is always reviewed
+  if (args.tasks[id].risk !== 'high' && !r.no_change && /^\s*-?\s*\*\*Review\*\*:\s*light\b/im.test(args.tasks[id].block)) {
+    return { ...r, review: { verdict: 'SKIPPED_LIGHT', report: 'marked "Review: light": gates, tests and wiring only', critical: [], findings: [], counts: { critical: 0, high: 0, medium: 0 } } }
+  }
   const review = await reviewTask(id, r)
   // reviewers approve tasks with real but "not blocking" bugs; those are cheapest to fix now
   const { critical, high, medium } = review.counts
-  if (review.verdict !== 'REJECTED' && !(critical || high || medium)) return { ...r, review }
+  const serious = review.verdict === 'REJECTED' || critical || high || medium
+  if (!serious && !(review.findings || []).length) return { ...r, review }
   const fix = await fixTask(id, r, review, isParallel)
   if (!fix || fix.failed || fix.incomplete) return { ...r, review: { ...review, report: `${review.report}\n\n(the fix did not finish: ${fix ? fix.notes || 'no reason given' : 'no report'})` } }
   const fixed = { ...r, committed: isParallel && shared ? false : fix.committed, files_changed: [...new Set([...(r.files_changed || []), ...(fix.files_changed || [])])] }
+  // LOW findings only: the gates and tests of wave-finish check the fix, no second look
+  if (!serious) return { ...fixed, review: { ...review, report: `${review.report}\n\n(LOW findings fixed, not reviewed again: ${fix.notes || ''})` } }
   const again = await reviewTask(id, fixed, review)
-  return { ...fixed, review: { ...again, report: `${again.report}\n\n### First review (fixed since)\n${review.report}` } }
+  return { ...fixed, review: { ...again, findings: [...(review.findings || []), ...(again.findings || [])], report: `${again.report}\n\n### First review (fixed since)\n${review.report}` } }
 }
 
 const results = []

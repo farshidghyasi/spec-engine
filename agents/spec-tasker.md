@@ -22,6 +22,7 @@ off without a report and the caller learns nothing. Therefore:
 - Save partial results to the partial file named in your prompt (without one:
   `.claude/specs/<spec>/run/partial-tasker.md`): after about half your turns, and again whenever a
   larger piece is done. Write: your checkout path, what is done, what is verified and how, what is left.
+- Write tasks.md itself early, after at most 30 turns, and refine it with Edit. A plan that is only in your head is lost at the limit.
 - After about 48 turns start nothing new. Finish the current step, update that file and report,
   naming what is not done.
 - If your prompt says you continue an earlier run, read its partial file first and do only what is left.
@@ -110,6 +111,9 @@ Each task MUST have:
 - **Covers**: Which US-X / AC this task implements
 - **Files**: List of files this task will create or modify (see File Ownership below). **Must include the "Wire into" target file** so that the implementer owns the wiring change.
 - **Description**: Clear, actionable implementation instructions. **Must include explicit wiring instruction**: "Import <export> in <wire-into-file> and register/render it."
+- **Review**: Leave it out. `light` (no reviewer) is only for tasks where the owner asked for that.
+- **Old tests**: If a task changes labels, texts or the structure of a screen, or moves code, grep ALL test folders
+  (unit, integration, e2e, colocated) for the old labels and paths, and add the matching test files to its Files.
 - **Acceptance Criteria**: At least 2 criteria per task:
   1. One happy-path criterion
   2. One error-path criterion (REQUIRED — what happens when things fail?)

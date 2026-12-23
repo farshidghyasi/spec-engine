@@ -10,7 +10,8 @@ setup_worktree() {
   local spec_name="$1"
   local use_worktree="$2"
 
-  if [[ "$use_worktree" != "true" ]]; then
+  # inside a workspace made by `spec-state workspace` this checkout already belongs to the spec
+  if [[ "$use_worktree" != "true" || "$(git branch --show-current)" == "spec/$spec_name" ]]; then
     WORK_DIR="$(pwd)"
     return 0
   fi

@@ -27,6 +27,22 @@ gates=("lint:npm run lint" "typecheck:npx tsc --noEmit" "test:npm test" "integra
 - `detect-gates` sets up incremental `tsc`. ESLint's `--cache` is not set by default: with type-aware rules it
   misses errors caused by changes in other files. Add it to the gate command if you use no such rules.
 
+## Related tests, unstable tests, red on purpose
+
+With `test_files_cmd` in `init.sh` (all settings are explained there) `wave-finish` adds a gate `tests`:
+
+- It runs the changed test files and those that name a changed source file, in groups at the same time.
+  `test_setup` gives each group its own database, for example a Postgres `CREATE DATABASE x TEMPLATE clean`.
+  A test that reaches the change only through other modules is **not** found; the last wave runs all tests.
+- `last_gates` (default `test`) wait for the last wave: the one after which no task is open. `run-gates` called by
+  hand defers nothing.
+- Failed files run once more alone, up to 12 runs. Pass: `UNSTABLE`, logged, never remembered as passed and does not block
+  the wave. Fail: the gate fails. With more failures nothing is repeated.
+- Agents run tests with `run-tests <spec> --files ...`, which gives every run its own database. The prompts say so.
+- `known-red <spec> --add <file> --task T-x --why "..."` names a file whose tests or type errors stay red until a later
+  task. It is left out until the wave of that task, then it must be green and leaves the list. `complete`
+  refuses while the list is not empty.
+
 ## Diff mode (baseline-aware)
 
 Projects with pre-existing failures must not block on them. `spec-state run-gates --baseline` runs

@@ -857,6 +857,10 @@ def cmd_complete(a) -> None:
     open_ = [tid for tid, t in tasks.items()
              if t.get("status") not in {"completed", "skipped", "decomposed"}
              or (t.get("status") == "completed" and t.get("wired") not in {"yes", "n/a"})]
+    red = get_path(state, "execution.known_red") or {}
+    if red and not open_:
+        print("incomplete: still red on purpose: " + ", ".join(red))
+        sys.exit(1)
     if open_ or not tasks:
         print("incomplete: " + (", ".join(open_) if open_ else "no tasks"))
         sys.exit(1)
@@ -995,10 +999,32 @@ def cmd_run_gates(a) -> None:
         cache = json.loads(cpath.read_text())
     except (OSError, ValueError):
         cache = {}
+    late = set((init_var(name, "last_gates") or ("test" if init_var(name, "test_files_cmd") else "")).split())
+    final = not a.defer or last_wave(state)
+    later = [n for n, _ in todo if n in late and not final]
+    if later:
+        print(f"{', '.join(later)}: deferred to the last wave")
+    todo = [(n, c) for n, c in todo if n not in later]
+    red = open_red(state)
+    if init_var(name, "test_files_cmd") and not a.baseline and not a.only and not (final and any(n == "test" for n, _ in todo)):
+        base = get_path(state, "execution.pre_wave_sha") or get_path(state, "reproducibility.git_sha_start")
+        picked = [f for f in (all_tests(name) if final else related_tests(name, changed_since(base))) if f not in red]
+        if picked:
+            todo.append(("tests", " ".join(picked)))
+        else:
+            print("tests: no test file is related to this change")
+
+    def job(n: str, c: str) -> tuple[int, str, float]:
+        if n != "tests" or (n, c) in gates:
+            return run_gate(c, a.timeout)
+        t0 = dt.datetime.now()
+        status, out = run_test_files(name, state, c.split(" "), a.timeout)
+        return {"PASS": 0, "FAIL": 1, "UNSTABLE": 75}[status], out, (dt.datetime.now() - t0).total_seconds()
+
     tree = snapshot_tree() if todo else ""
     hit = {(n, c): cache[f"{n}:{c}"] for n, c in todo if not (a.baseline or a.no_cache) and cache.get(f"{n}:{c}", {}).get("tree") == tree}
     with ThreadPoolExecutor(1 if init_var(name, "gates_serial") else max(1, len(todo))) as pool:
-        jobs = {(n, c): pool.submit(run_gate, c, a.timeout) for n, c in todo if (n, c) not in hit}
+        jobs = {(n, c): pool.submit(job, n, c) for n, c in todo if (n, c) not in hit}
     clean = bool(jobs) and snapshot_tree() == tree  # a gate that rewrites files proves nothing about them
     for n, c in todo:
         if (n, c) in hit:
@@ -1016,6 +1042,16 @@ def cmd_run_gates(a) -> None:
             baseline[n] = errs
             print(f"{n}: baseline {errs} errors (exit {rc})")
             continue
+        if n == "tests" and (n, c) not in gates and rc == 75:
+            print(f"tests: UNSTABLE, not a clean pass ({out.splitlines()[-1].split(': ', 1)[-1]})")
+            append_log(state, "tests_unstable", wave=a.wave, details=out.splitlines()[-1])
+            continue
+        if rc != 0 and red and errs > 0:
+            left = [x for x in out.splitlines() if not any(re.search(re.escape(f) + r"(\(|:)\d", x) for f in red)]
+            if len(left) < len(out.splitlines()) and not count_errors("\n".join(x for x in left if not re.match(r"\s*(npm (error|ERR!)|ELIFECYCLE|\[ELIFECYCLE\])", x))):
+                print(f"{n}: PASS ({errs} errors, all in files that are red on purpose)")
+                append_log(state, "gate_passed", wave=a.wave, details=f"{n}: {errs} errors red on purpose")
+                continue
         base = baseline.get(n)
         ok = rc == 0 or (base is not None and (0 < errs <= base or errs == base == -1))
         print(f"{n}: {'PASS' if ok else 'FAIL'} (exit {rc}, errors {errs}, baseline {base}, {secs:.0f}s)")
@@ -1051,6 +1087,224 @@ def cmd_run_gates(a) -> None:
     if failures:
         print("GATES FAILED: " + ", ".join(failures))
         sys.exit(1)
+
+
+# ---------------------------------------------------------------- tests in groups, red on purpose
+
+TEST_FILE_RE = re.compile(r"\.(test|spec)\.[a-z]+$|_(test|spec)\.(py|go|rb|exs)$|(^|/)test_[^/]*\.py$")
+FINAL_STATUSES = {"completed", "skipped", "decomposed"}
+
+
+def open_red(state: dict) -> dict:
+    """Files that are red on purpose and not due yet: the task that turns them green is still to come."""
+    ex, tasks = state.get("execution") or {}, state.get("tasks") or {}
+    batch = set(ex.get("current_batch") or [])
+    return {f: r for f, r in (ex.get("known_red") or {}).items()
+            if r["task"] in tasks and r["task"] not in batch and tasks[r["task"]].get("status") not in FINAL_STATUSES}
+
+
+def last_wave(state: dict) -> bool:
+    batch = set(get_path(state, "execution.current_batch") or [])
+    return all(tid in batch or t.get("status") in FINAL_STATUSES for tid, t in (state.get("tasks") or {}).items())
+
+
+def cmd_known_red(a) -> None:
+    """List, add or remove files whose tests or types are red until a later task is done."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+    red = state.setdefault("execution", {}).setdefault("known_red", {})
+    if a.add:
+        t = (state.get("tasks") or {}).get(a.task or "")
+        if t is None or t.get("status") in FINAL_STATUSES or a.task in (state["execution"].get("current_batch") or []):
+            die("--task must name a task that is still to come: it has to turn the file green")
+        if not (a.why or "").strip():
+            die("--why is missing: say what makes the file red until then")
+        for f in a.add:
+            if not Path(f).is_file():
+                die(f"no such file: {f}")
+            red[f] = {"task": a.task, "why": a.why.strip()}
+            append_log(state, "known_red_added", task_id=a.task, details=f"{f}: {a.why.strip()}")
+    for f in a.remove or []:
+        red.pop(f, None)
+    if a.add or a.remove:
+        save_state(name, state)
+    print("\n".join(f"{f}: red until {r['task']} ({r['why']})" for f, r in red.items()) or "nothing is red on purpose")
+
+
+def stem(f: str) -> str:
+    return re.sub(r"(/index)?\.[A-Za-z]+$", "", f)
+
+
+def related_tests(name: str, changed: list[str]) -> list[str]:
+    """Changed test files, and test files that name a changed file. Every test file is read once.
+    A test that reaches the change only through other modules is not found; the last wave runs everything."""
+    tests = all_tests(name)
+    code = {stem(f) for f in changed if Path(f).suffix in SOURCE_EXT and not TEST_FILE_RE.search(f)}
+    names = {k.split("/", 1)[1] if k.startswith("src/") else k for k in code}
+    parts = [re.escape(k) if "/" in k else "(?:/|(?:import|from) )" + re.escape(k) for k in sorted(names, key=len, reverse=True)]
+    parts += [re.escape(k.replace("/", ".")) for k in names if "/" in k]  # python modules
+    rx = re.compile(r"(?<![\w-])(?:" + "|".join(parts) + r")(?![\w-])") if parts else None
+    always = init_var(name, "test_always")
+    out = []
+    for t in tests:
+        if t in changed or (always and re.search(always, t)):
+            out.append(t)
+            continue
+        try:
+            text = Path(t).read_text(errors="ignore")
+        except OSError:
+            continue
+        near = (stem(os.path.normpath(os.path.join(os.path.dirname(t), s + ("" if Path(s).suffix in SOURCE_EXT else ".x"))))
+                for s in IMPORT_RE.findall(text) if s.startswith("."))
+        if (rx and rx.search(text)) or any(n in code for n in near):
+            out.append(t)
+    return out
+
+
+def all_tests(name: str) -> list[str]:
+    skip = init_var(name, "test_ignore")
+    files = git_run("ls-files", "-co", "--exclude-standard", "-z").stdout.split("\0")
+    return sorted({f for f in files if TEST_FILE_RE.search(f) and not f.startswith(NOT_CODE) and Path(f).is_file()
+                   and not (skip and re.search(skip, f))})
+
+
+def test_prefix(name: str, state: dict) -> str:
+    return get_path(state, "execution.workspace.db_prefix") or re.sub(r"\W+", "_", name.lower())[:30] + "_"
+
+
+def run_test_files(name: str, state: dict, files: list[str], timeout: int) -> tuple[str, str]:
+    """PASS | UNSTABLE | FAIL and the output. Groups run at the same time, each with its own $SPEC_TEST_DB.
+    Failed files run once more, alone: what passes then is unstable, which is never reported as a pass."""
+    cmd = init_var(name, "test_files_cmd")
+    setup, teardown = init_var(name, "test_setup"), init_var(name, "test_teardown")
+    solo = init_var(name, "test_alone")
+    alone = [f for f in files if solo and re.search(solo, f)]
+    rest = [f for f in files if f not in alone]
+    n = max(1, min(int(init_var(name, "test_groups") or min(8, max(1, (os.cpu_count() or 4) // 2))), len(rest)))
+    prefix = f"{test_prefix(name, state)}t{os.getpid()}_"
+
+    def run(tag: str, fs: list[str]) -> tuple[int, str]:
+        env = f"export SPEC_TEST_DB={shlex.quote(prefix + tag)} SPEC_TEST_GROUP={shlex.quote(tag)}\n"
+        try:
+            rc, out, _ = run_gate(env + (f"{setup}\n[ $? -eq 0 ] || {{ echo 'error: test_setup failed'; exit 97; }}\n" if setup else "")
+                                  + f"{cmd} {' '.join(shlex.quote(f) for f in fs)}", timeout)
+        finally:
+            if teardown:
+                run_gate(env + teardown, 120)
+        return rc, re.sub(r"\x1b\[[0-9;]*m", "", out)
+
+    groups = [(str(i), rest[i::n]) for i in range(n) if rest[i::n]]
+    with ThreadPoolExecutor(max(1, len(groups))) as pool:
+        got = list(pool.map(lambda g: (g, *run(*g)), groups))
+    if alone:
+        got.append((("alone", alone), *run("alone", alone)))
+    text = "\n".join(f"== group {g[0]}: {len(g[1])} files, exit {rc}\n{out}" for g, rc, out in got)
+    bad = [(g, rc, out) for g, rc, out in got if rc != 0]
+    if not bad:
+        return "PASS", text
+    if any(rc == 97 for _, rc, _ in bad):
+        return "FAIL", text
+    again: list[list[str]] = []
+    suspects: set[str] = set()
+    for (_, fs), _, out in bad:
+        red = [line for line in out.splitlines() if re.search(r"\bFAIL(ED|URE)?\b|✗|✖|❯|\berror\b", line, re.I)]
+        named = [f for f in fs if any(f in line for line in red)]
+        # the rest of the group runs again too: a failure that no line ties to a file must not get lost
+        suspects |= set(named or fs)
+        again += [[f] for f in named or fs] + ([[f for f in fs if f not in named]] if named and len(named) < len(fs) else [])
+    if len(again) > 12:
+        return "FAIL", text + "\nerror: too many failing files for chance; not run again"
+    failed = []
+    for i, fs in enumerate(again):
+        rc, out = run(f"r{i}", fs)
+        text += f"\n== again, alone: {' '.join(fs)}: exit {rc}\n{out}"
+        if rc != 0:
+            failed.append(fs)
+    if failed:
+        return "FAIL", text + "\n" + "\n".join(f"FAILED: {f}" for fs in failed for f in fs)
+    return "UNSTABLE", text + "\nUNSTABLE (failed in a group, passed alone): " + " ".join(sorted(suspects))
+
+
+def cmd_run_tests(a) -> None:
+    """Run test files the way init.sh says, on their own database. Without files: those related to the change."""
+    name = resolve_spec(a.spec)
+    if not init_var(name, "test_files_cmd"):
+        die(f"set test_files_cmd in {spec_dir(name) / 'init.sh'}, e.g. test_files_cmd=\"npx vitest run\"")
+    state = load_state(name)
+    base = get_path(state, "execution.pre_wave_sha") or get_path(state, "reproducibility.git_sha_start")
+    files = a.files or (all_tests(name) if a.all else related_tests(name, changed_since(base)))
+    red = [] if a.files else [f for f in files if f in open_red(state)]
+    files = [f for f in files if f not in red]
+    if a.list or not files:
+        print("\n".join(files) or "no related test files")
+        return
+    status, out = run_test_files(name, state, files, a.timeout)
+    print(out if len(out) < 20000 else out[:4000] + "\n[...]\n" + out[-16000:])
+    print(f"tests: {status} ({len(files)} files" + (f", {len(red)} red on purpose left out" if red else "") + ")")
+    sys.exit(1 if status == "FAIL" else 0)
+
+
+# ---------------------------------------------------------------- one workspace per spec
+
+def cmd_workspace(a) -> None:
+    """A checkout of its own for a spec: worktree, branch, database prefix and a reserved migration number."""
+    import fcntl  # only here: missing on Windows
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+    reg_path = common / "spec-engine-workspaces.json"
+    with (common / "spec-engine-workspaces.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # two sessions must not reserve the same number
+        reg = json.loads(reg_path.read_text()) if reg_path.exists() else {}
+        branches = set(git("branch", "--format=%(refname:short)").splitlines())
+        reg = {n: w for n, w in reg.items() if Path(w["path"]).exists() or w["branch"] in branches}
+        if a.list:
+            print("\n".join(f"{n}: {w['path']}  branch {w['branch']}  databases {w['db_prefix']}*"
+                            + (f"  migration {w['migration']}" if w.get("migration") else "") for n, w in reg.items()) or "no workspaces")
+            return
+        name = resolve_spec(a.spec)
+        top = Path(git("rev-parse", "--show-toplevel"))
+        if name in reg:
+            die(f"{name} already has a workspace: {reg[name]['path']} (branch {reg[name]['branch']})")
+        if get_path(load_state(name), "execution.current_batch"):
+            die("a wave is open in this checkout; finish it first")
+        path = Path(a.dir).resolve() if a.dir else top.parent / f"{top.name}-{name}"
+        branch = a.branch or f"spec/{name}"
+        if path.exists():
+            die(f"{path} already exists")
+        ws = {"path": str(path), "branch": branch, "db_prefix": re.sub(r"\W+", "_", name.lower())[:30] + "_", "migration": ""}
+        folder = init_var(name, "migrations")
+        if folder:
+            roots = [line[9:] for line in git("worktree", "list", "--porcelain").splitlines() if line.startswith("worktree ")]
+            used = [m.group(1) for r in roots for f in (Path(r) / folder).glob("*") if (m := re.match(r"(\d+)", f.name))]
+            used += [w["migration"] for w in reg.values() if w.get("migration")]
+            if not any(len(u) > 6 for u in used):  # longer ones are timestamps, which do not collide
+                ws["migration"] = str(max((int(u) for u in used), default=0) + 1).zfill(max((len(u) for u in used), default=4))
+        r = git_run("worktree", "add", *([] if branch in branches else ["-b", branch]), str(path), *([branch] if branch in branches else []))
+        if r.returncode != 0:
+            die(f"git worktree add failed: {r.stderr.strip()}")
+        reg[name] = ws
+        reg_path.write_text(json.dumps(reg, indent=2) + "\n")
+    sd = path / spec_dir(name)
+    shutil.copytree(spec_dir(name), sd, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".executing"))  # also what is not committed yet
+    for f in ("lessons.json", "rules.md"):
+        if (SPECS_DIR / f).exists():
+            shutil.copy2(SPECS_DIR / f, path / SPECS_DIR / f)
+    state = json.loads((sd / "state.json").read_text())
+    state.setdefault("execution", {})["workspace"] = ws
+    append_log(state, "workspace_created", details=json.dumps(ws))
+    (sd / "state.json").write_text(json.dumps(state, indent=2) + "\n")
+    print(f"workspace of {name}: {path}\nbranch: {branch}\ndatabases: {ws['db_prefix']}*" + (f"\nmigration number: {ws['migration']} (reserved)" if ws["migration"] else ""))
+    for f in init_var(name, "workspace_copy").split():
+        if (top / f).is_file():
+            (path / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(top / f, path / f)
+            print(f"copied: {f}")
+    setup = init_var(name, "workspace_setup")
+    if setup:
+        rc, out, _ = run_gate(f"cd {shlex.quote(str(path))} && {setup}", 1800)
+        print(f"setup: exit {rc}\n" + "\n".join(out.splitlines()[-5:]))
+        if rc != 0:
+            sys.exit(1)
+    print(f"Work on {name} only there from now on: cd {path}")
 
 
 def cmd_hook(a) -> None:
@@ -1326,6 +1580,22 @@ def resume_hint(name: str) -> str:
     return f"resume: python3 {Path(__file__).resolve()} wave-start {name}   (or /spec-exec {name})"
 
 
+def review_news(name: str) -> str:
+    """What reviewers found in the earlier waves, newest first, each once, at most 10 lines."""
+    seen: dict[str, str] = {}
+    files = sorted(run_dir(name).glob("wave-*-results.json"), key=lambda p: int(p.name.split("-")[1]) if p.name.split("-")[1].isdigit() else -1, reverse=True)
+    for p in files:
+        try:
+            found = [f for r in load_results(p) for f in (r.get("review") or {}).get("findings") or []]
+        except (ValueError, OSError, SystemExit):
+            continue
+        for f in found:
+            title = " ".join(str(f.get("title") or "").split())[:160]
+            if title and f.get("severity") != "LOW":
+                seen.setdefault(title.lower(), f"- [{f.get('severity')}] {title}")
+    return "\n".join(list(seen.values())[:10])
+
+
 def cmd_wave_start(a) -> None:
     """Open the next wave: guard the tree, mark tasks in_progress, write the Workflow args JSON."""
     name = resolve_spec(a.spec)
@@ -1375,7 +1645,18 @@ def cmd_wave_start(a) -> None:
             lessons = "\n".join(f"- [{x.get('category')}] {x.get('lesson')}" for x in picked)
         except (json.JSONDecodeError, AttributeError):
             pass
+    rules = [p.read_text().strip() for p in (SPECS_DIR / "rules.md", d / "rules.md") if p.exists()]
+    ws = ex.get("workspace") or {}
+    if ws.get("migration"):
+        rules.append(f"- A new migration of this spec has the reserved number {ws['migration']}, whatever other text says; a second one counts on from there.")
+    if init_var(name, "test_files_cmd"):
+        rules.append(f"- Run tests only like this, from the root of your checkout: python3 {Path(__file__).resolve()} run-tests {name} --files <test files>. "
+                     "It gives every run its own database. Before you believe a failure, run that file alone.")
+    red = open_red(state)
+    if red:
+        rules.append("- Red on purpose, do not fix or report: " + "; ".join(f"{f} until {x['task']} ({x['why']})" for f, x in red.items()))
     wargs = {
+        "rules": "\n".join(rules), "news": review_news(name),
         "spec": name, "wave": w, "groups": b["groups"], "sequential": b["sequential"],
         "tasks": {tid: {"block": task_block(name, tid), "files": tasks[tid].get("files", []), "risk": tasks[tid].get("risk", "normal"),
                         "wireInto": parse_tasks_md(name)[tid]["fields"].get("wire into", "")} for tid in ids},
@@ -1427,8 +1708,7 @@ def cmd_wave_finish(a) -> None:
     if not rpath.exists():
         die(f"missing {rpath}: save the Workflow result array there first")
     ex["finish"] = None  # only a run that reaches the end without problems counts
-    raw = json.loads(rpath.read_text())
-    results = {r["task"]: r for r in (raw.get("results", raw) if isinstance(raw, dict) else raw) if isinstance(r, dict) and "task" in r}
+    results = {r["task"]: r for r in load_results(rpath)}
     tasks = state["tasks"]
     here = git("branch", "--show-current")
     top = git("rev-parse", "--show-toplevel")
@@ -1554,7 +1834,7 @@ def cmd_wave_finish(a) -> None:
     found = lint_files(changed)
     if found:
         problems.append("test-lint (these fail in CI, not locally):\n" + "\n".join("  " + x for x in found))
-    g = self_cmd("run-gates", name, "--wave", str(w), *(["--changed", *changed] if changed else []))
+    g = self_cmd("run-gates", name, "--wave", str(w), "--defer", *(["--changed", *changed] if changed else []))
     gate_out = g.stdout.strip()
     if "gates: MISSING." in gate_out:
         decisions.append(NO_GATES.format(name=name))
@@ -1587,6 +1867,14 @@ def cmd_wave_finish(a) -> None:
         md.parent.mkdir(parents=True, exist_ok=True)
         md.write_text(f"# Wave {w}: review per task\n\n" + "\n\n".join(f"## {tid}: {rv.get('verdict')}\n\n{rv.get('report', '')}" for tid, rv in reviews) + "\n")
         print("\nREVIEW: " + ", ".join(f"{tid} {rv.get('verdict')}" for tid, rv in reviews) + f"  ({md})")
+    for tid in ids:
+        for key, text in (("not_run", "not run"), ("not_checked", "not checked")):
+            if (results.get(tid) or {}).get(key):
+                print(f"{text} {tid}: " + "; ".join(results[tid][key]))
+        for x in (results.get(tid) or {}).get("red_until") or []:
+            if x.get("file") not in (ex.get("known_red") or {}):
+                print(f"{tid} says {x.get('file')} stays red until {x.get('task')}: {x.get('why')}\n  If that is right: spec-state known-red {name} "
+                      f"--add {x.get('file')} --task {x.get('task')} --why \"...\"")
     if wiring_out:
         print("\n" + wiring_out)
     loose = [f for f in dirty_files() if not inside(f, wave_paths(state, ids)) and f not in foreign]
@@ -1594,6 +1882,12 @@ def cmd_wave_finish(a) -> None:
         print("\nNOT PART OF THE WAVE (no task owns or reported them; wave-commit leaves them out unless you pass "
               "--include <file>):\n" + "\n".join("  " + f for f in loose))
     if not problems and not decisions:
+        due = [f for f in ex.get("known_red") or {} if f not in open_red(state)]
+        if due:  # their task is in this wave and everything passed with them
+            for f in due:
+                ex["known_red"].pop(f)
+            save_state(name, state)
+            print("no longer red on purpose: " + ", ".join(due))
         print(f"\nOK. NEXT: review the wave (workflows/verify.js), then: spec-state wave-commit {name} [--fail T-x ...]")
         return
     print("\nPROBLEMS:\n" + "\n\n".join(decisions + problems))
@@ -1611,6 +1905,83 @@ def cmd_wave_finish(a) -> None:
         print(f"\nSTOP: 2 debugger attempts used. Commit what passes with: spec-state wave-commit {name} --force --fail {' '.join(bad)}"
               f"\n      or undo the wave with: spec-state wave-rollback {name}\n{resume_hint(name)}")
     sys.exit(1)
+
+
+def load_results(path: Path) -> list[dict]:
+    """Results of a wave: the plain array, or the output file the Workflow tool leaves (its `result`)."""
+    raw = json.loads(path.read_text())
+    if isinstance(raw, dict):
+        raw = raw.get("result", raw.get("results"))
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if not isinstance(raw, list):
+        die(f"{path} holds no result array")
+    return [r for r in raw if isinstance(r, dict) and "task" in r]
+
+
+def cmd_wave_close(a) -> None:
+    """Results, merge, gates, tests, wiring, commit and the next wave in one go. Stops at the first thing that
+    needs a decision. The full output is in run/wave-N-finish.txt; at most 20 lines are printed."""
+    name = resolve_spec(a.spec)
+    state = load_state(name)
+    ex = state.setdefault("execution", {})
+    ids = ex.get("current_batch") or []
+    if not ids:
+        die("no wave in progress (run wave-start)")
+    w = current_wave_index(state)
+    log = run_dir(name) / f"wave-{w}-finish.txt"
+    lines: list[str] = []
+
+    def stop(code: int, *more: str) -> None:
+        out = [x[:220] for x in [*lines, *more] if x.strip()]
+        print("\n".join(out if len(out) <= 20 else [*out[:19], f"[{len(out) - 19} more lines: {log}]"]))
+        sys.exit(code)
+
+    if a.results:
+        src = Path(a.results)
+        results = load_results(src)
+        (run_dir(name) / f"wave-{w}-results.json").write_text(json.dumps(results, indent=1) + "\n")
+        raw = json.loads(src.read_text())
+        tokens = raw.get("totalTokens") if isinstance(raw, dict) else 0
+        sha = sha256(src)
+        # spec-loop.sh counts the whole session itself
+        if tokens and ex.get("results_booked") != sha and not os.environ.get("SPEC_ENGINE_LOOP"):
+            self_cmd("tokens-add", name, str(tokens), "--phase", "execute", "--agent", "workflow", "--wave", str(w))
+            self_cmd("set", name, "execution.results_booked", sha)
+    r = self_cmd("wave-finish", name, *(["--after-debugger"] if a.after_debugger else []), *(["--keep-shared", *a.keep_shared] if a.keep_shared else []))
+    log.write_text(r.stdout + r.stderr)
+    out = r.stdout.splitlines()
+    if r.returncode != 0:
+        at = next((i for i, x in enumerate(out) if x == "PROBLEMS:"), 0)
+        nxt = next((i for i, x in enumerate(out) if x.startswith(("NEXT:", "STOP:"))), len(out))
+        # the next step matters most, so it is never what gets cut
+        body, tail = [x for x in [*out[at:nxt], *r.stderr.splitlines()] if x.strip()], out[nxt:nxt + 4]
+        lines += [f"wave {w}: NOT CLOSED (all output: {log})", *body[:12], *([f"[{len(body) - 12} more lines]"] if len(body) > 12 else []), *tail]
+        stop(r.returncode)
+    lines += [x for x in out if re.match(r"failed: T|T-\S+ (deleted|not created|needed no change)|\S+: (UNSTABLE|deferred)|NOT PART|  \S+$|(not run|not checked) ", x)]
+    results = {x["task"]: x for x in load_results(run_dir(name) / f"wave-{w}-results.json")}
+    tasks, fail = load_state(name)["tasks"], set(a.fail or [])
+    live = [t for t in ids if tasks[t].get("status") == "in_progress" and t not in fail]
+    rv = {t: (results.get(t) or {}).get("review") or {} for t in live}
+    if not a.reviewed:
+        bad = [f"{t} {rv[t].get('verdict') or 'NO_REVIEW'}" for t in live if tasks[t].get("risk") != "low"
+               and (rv[t].get("critical") or rv[t].get("verdict") not in ("APPROVED", "SKIPPED_LOW_RISK", "SKIPPED_LIGHT"))]
+        if bad:
+            stop(2, f"wave {w}: NOT COMMITTED. Review not settled: {', '.join(bad)} ({spec_dir(name) / 'evidence/reviews' / f'wave-{w}-tasks.md'})",
+                 f"NEXT: fix or review it, then: spec-state wave-close {name} --reviewed [--fail T-x]")
+        high = [t for t in live if tasks[t].get("risk") == "high"]
+        if high:
+            stop(2, f"wave {w}: checks passed, NOT COMMITTED. High risk needs the wave review: {', '.join(high)}",
+                 f"NEXT: workflows/verify.js (execution-core step 4), then: spec-state wave-close {name} --reviewed [--fail T-x]")
+    c = self_cmd("wave-commit", name, *(["--fail", *sorted(fail)] if fail else []), *(["--include", *a.include] if a.include else []))
+    if c.returncode != 0:
+        stop(c.returncode, f"wave {w}: NOT COMMITTED", *(c.stdout + c.stderr).splitlines())
+    lines.insert(0, c.stdout.splitlines()[0])
+    lines += [x for x in c.stdout.splitlines()[1:] if x.startswith(("code of failed", "committed although"))]
+    if a.no_start:
+        stop(0, f"NEXT: spec-state wave-start {name}")
+    n = self_cmd("wave-start", name)
+    stop(n.returncode, *(n.stdout + n.stderr).splitlines())
 
 
 def cmd_wave_commit(a) -> None:
@@ -2815,7 +3186,7 @@ def main(argv: list[str] | None = None) -> None:
     add("complete", cmd_complete, help="exit 0 if all tasks completed and wired")
     add("gates", cmd_gates, help="list gates from init.sh")
     p = add("detect-gates", cmd_detect_gates, help="auto-detect gates and write to init.sh"); p.add_argument("--force", action="store_true")
-    p = add("run-gates", cmd_run_gates, help="run gates in diff mode, persist evidence"); p.add_argument("--wave", type=int); p.add_argument("--baseline", action="store_true"); p.add_argument("--no-cache", action="store_true", help="run gates again although they passed on these files"); p.add_argument("--only", nargs="*"); p.add_argument("--integration", action="store_true"); p.add_argument("--changed", nargs="*"); p.add_argument("--timeout", type=int, default=900)
+    p = add("run-gates", cmd_run_gates, help="run gates in diff mode, persist evidence"); p.add_argument("--wave", type=int); p.add_argument("--baseline", action="store_true"); p.add_argument("--no-cache", action="store_true", help="run gates again although they passed on these files"); p.add_argument("--only", nargs="*"); p.add_argument("--defer", action="store_true", help="leave last_gates and unrelated tests to the last wave"); p.add_argument("--integration", action="store_true"); p.add_argument("--changed", nargs="*"); p.add_argument("--timeout", type=int, default=900)
     p = add("hook", cmd_hook, help="run hook_on_<event> from init.sh (30s timeout)"); p.add_argument("event", choices=["wave_start", "task_complete", "spec_complete"]); p.add_argument("args", nargs="*")
     p = add("tokens-add", cmd_tokens_add, help="add tokens to execution.total_tokens"); p.add_argument("n", type=int); p.add_argument("--iteration", action="store_true"); p.add_argument("--phase", help="record a dispatch: plan|threat-model|tasks|validate|execute|review|docs|..."); p.add_argument("--agent"); p.add_argument("--model"); p.add_argument("--wave", type=int); p.add_argument("--seconds", type=float); p.add_argument("--cache-read", type=int, help="cache-read tokens (recorded, not budgeted)"); p.add_argument("--cost-usd", type=float)
     add("budget-ok", cmd_budget_ok, help="exit 1 if total_tokens >= budget_cap")
@@ -2825,6 +3196,10 @@ def main(argv: list[str] | None = None) -> None:
     p = add("wave-start", cmd_wave_start, help="open the next wave: dirty-tree guard, tasks in_progress, write run/wave-N-args.json"); p.add_argument("--no-parallel", action="store_true"); p.add_argument("--allow-dirty", action="store_true")
     p = add("task-diff", cmd_task_diff, help="write the diff of a task (or of the wave) to run/ and print the path"); p.add_argument("task", nargs="?"); p.add_argument("--checkout", default=".", help="worktree the task was done in"); p.add_argument("--files", nargs="*", help="files changed besides the declared ones")
     p = add("wave-finish", cmd_wave_finish, help="merge worktrees, post-merge cmds, gates, wiring (idempotent; re-run after fixes)"); p.add_argument("--results", help="Workflow result JSON (default run/wave-N-results.json)"); p.add_argument("--after-debugger", action="store_true", help="a spec-debugger ran since the last wave-finish (counts one of its 2 attempts)"); p.add_argument("--keep-shared", nargs="*", metavar="FILE", help="accept these edits to parallel.shared_files that no task of the wave owns")
+    p = add("wave-close", cmd_wave_close, help="wave-finish, wave-commit and wave-start in one, short output; stops when something needs a decision"); p.add_argument("--results", metavar="FILE", help="output file of the Workflow tool, or a result array (default run/wave-N-results.json)"); p.add_argument("--after-debugger", action="store_true"); p.add_argument("--keep-shared", nargs="*", metavar="FILE"); p.add_argument("--include", nargs="*", metavar="FILE"); p.add_argument("--fail", nargs="*", metavar="T-x"); p.add_argument("--reviewed", action="store_true", help="the open review points of this wave are settled"); p.add_argument("--no-start", action="store_true", help="do not open the next wave")
+    p = add("run-tests", cmd_run_tests, help="run test files in groups, each on its own database (default: tests related to the change)"); p.add_argument("--files", nargs="*"); p.add_argument("--all", action="store_true"); p.add_argument("--list", action="store_true", help="only print the files"); p.add_argument("--timeout", type=int, default=900)
+    p = add("known-red", cmd_known_red, help="files that are red on purpose until a later task is done"); p.add_argument("--add", nargs="*", metavar="FILE"); p.add_argument("--task"); p.add_argument("--why"); p.add_argument("--remove", nargs="*", metavar="FILE")
+    p = add("workspace", cmd_workspace, help="own worktree, branch, database prefix and migration number for a spec"); p.add_argument("--dir"); p.add_argument("--branch"); p.add_argument("--list", action="store_true")
     p = add("wave-commit", cmd_wave_commit, help="finalize the open wave and git commit it"); p.add_argument("--include", nargs="*", metavar="FILE", help="also commit these files that no task owns or reported"); p.add_argument("--include-failed", action="store_true", help="commit the code of failed tasks too"); p.add_argument("--fail", nargs="*", help="task ids to mark failed (e.g. reviewer-rejected)"); p.add_argument("--force", action="store_true", help="commit although the last wave-finish did not pass on this tree (logged)")
     p = add("check-clean", cmd_check_clean, help="exit 1 and list uncommitted files that block the next wave"); p.add_argument("--tracked", action="store_true", help="ignore untracked files")
     p = add("clear-failed", cmd_clear_failed, help="undo the uncommitted code of a skipped or split task (saves a patch)"); p.add_argument("task")
