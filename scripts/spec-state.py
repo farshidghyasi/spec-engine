@@ -1288,7 +1288,8 @@ def cmd_wave_start(a) -> None:
     ids = [tid for g in b["groups"] for tid in g] + b["sequential"]
     ex["current_batch"] = ids
     ex["pre_wave_sha"] = git("rev-parse", "HEAD")
-    ex["finish_attempts"] = 0
+    ex.pop("finish_attempts", None)  # counter of older versions
+    ex["debugger_runs"] = 0
     ex["kept_shared"], ex["post_merge_outputs"], ex["finish"], ex["reported"], ex["merged_files"] = [], {}, None, {}, {}
     tasks = state["tasks"]
     for tid in ids:
@@ -1463,7 +1464,7 @@ def cmd_wave_finish(a) -> None:
             problems.append("wiring failed: " + ", ".join(wiring_fail) +
                             " (see tasks.<id>.wiring in state.json and the task's 'Wire into' line)")
     ex = state.setdefault("execution", {})
-    ex["finish_attempts"] = int(ex.get("finish_attempts") or 0) + (1 if problems else 0)
+    ex["debugger_runs"] = runs = int(ex.get("debugger_runs") or 0) + (1 if a.after_debugger else 0)
     ex["finish"] = {"ok": not problems and not decisions, "tree": snapshot_tree(), "at": now()}
     append_log(state, "wave_checked", wave=w, details=f"merged={merged} failed={len(failed)} problems={len(problems) + len(decisions)}")
     save_state(name, state)
@@ -1489,9 +1490,10 @@ def cmd_wave_finish(a) -> None:
               + ("; then handle the other problems." if problems else f", then re-run: spec-state wave-finish {name}"))
     if not problems:
         sys.exit(1)
-    if ex["finish_attempts"] <= 2:
-        print(f"\nNEXT: dispatch spec-debugger with the problems above (attempt {ex['finish_attempts']}/2), "
-              f"then re-run: spec-state wave-finish {name}")
+    if runs < 2:
+        print(f"\nNEXT: dispatch spec-debugger with the problems above (attempt {runs + 1}/2), "
+              f"then run: spec-state wave-finish {name} --after-debugger"
+              f"\n      (fixed it without a debugger, e.g. bookkeeping: spec-state wave-finish {name})")
     else:
         bad = wiring_fail or live
         print(f"\nSTOP: 2 debugger attempts used. Commit what passes with: spec-state wave-commit {name} --force --fail {' '.join(bad)}"
@@ -1564,7 +1566,7 @@ def cmd_wave_commit(a) -> None:
     ex["current_batch"] = []
     ex["pre_wave_sha"] = ex["finish"] = None
     ex["reported"], ex["merged_files"] = {}, {}
-    ex["finish_attempts"] = 0
+    ex["debugger_runs"] = 0
     append_log(state, "wave_completed", wave=w, details=f"completed={done} failed={bad}")
     save_state(name, state)
     nxt = compute_batch(name, load_state(name), False)  # advances current_wave; must land in this commit
@@ -1615,7 +1617,7 @@ def cmd_wave_rollback(a) -> None:
     for tid in ids:
         state["tasks"][tid]["status"] = "pending"
         rewrite_task_field(name, tid, "Status", "pending")
-    ex["current_batch"], ex["pre_wave_sha"], ex["finish_attempts"], ex["finish"] = [], None, 0, None
+    ex["current_batch"], ex["pre_wave_sha"], ex["debugger_runs"], ex["finish"] = [], None, 0, None
     append_log(state, "wave_rolled_back", wave=w, details=f"reset to {pre}")
     save_state(name, state)
     print(f"wave {w} rolled back to {pre}; tasks {', '.join(ids)} are pending")
@@ -2688,7 +2690,7 @@ def main(argv: list[str] | None = None) -> None:
     add("exec-start", cmd_exec_start, help="mark spec as executing (enables hook gates)")
     add("exec-end", cmd_exec_end, help="clear executing marker")
     p = add("wave-start", cmd_wave_start, help="open the next wave: dirty-tree guard, tasks in_progress, write run/wave-N-args.json"); p.add_argument("--no-parallel", action="store_true"); p.add_argument("--allow-dirty", action="store_true")
-    p = add("wave-finish", cmd_wave_finish, help="merge worktrees, post-merge cmds, gates, wiring (idempotent; re-run after fixes)"); p.add_argument("--results", help="Workflow result JSON (default run/wave-N-results.json)"); p.add_argument("--keep-shared", nargs="*", metavar="FILE", help="accept these edits to parallel.shared_files that no task of the wave owns")
+    p = add("wave-finish", cmd_wave_finish, help="merge worktrees, post-merge cmds, gates, wiring (idempotent; re-run after fixes)"); p.add_argument("--results", help="Workflow result JSON (default run/wave-N-results.json)"); p.add_argument("--after-debugger", action="store_true", help="a spec-debugger ran since the last wave-finish (counts one of its 2 attempts)"); p.add_argument("--keep-shared", nargs="*", metavar="FILE", help="accept these edits to parallel.shared_files that no task of the wave owns")
     p = add("wave-commit", cmd_wave_commit, help="finalize the open wave and git commit it"); p.add_argument("--include", nargs="*", metavar="FILE", help="also commit these files that no task owns or reported"); p.add_argument("--include-failed", action="store_true", help="commit the code of failed tasks too"); p.add_argument("--fail", nargs="*", help="task ids to mark failed (e.g. reviewer-rejected)"); p.add_argument("--force", action="store_true", help="commit although the last wave-finish did not pass on this tree (logged)")
     p = add("check-clean", cmd_check_clean, help="exit 1 and list uncommitted files that block the next wave"); p.add_argument("--tracked", action="store_true", help="ignore untracked files")
     p = add("clear-failed", cmd_clear_failed, help="undo the uncommitted code of a skipped or split task (saves a patch)"); p.add_argument("task")
