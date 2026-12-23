@@ -2,7 +2,7 @@
 
 Behaviour changes are marked **Changed behaviour**.
 
-## Unreleased
+## 3.3.0 (2026-12-23)
 
 - **Changed behaviour** `wave-finish` no longer fails a task for a declared file it deleted and reported, or left out
   with a reason (`not_created`). A task that changed nothing passes if it says why (`no_change`) and its reviewer agrees.
