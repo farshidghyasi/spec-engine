@@ -1109,5 +1109,26 @@ jobs:
         self.assertEqual(json.loads((run / "wave-0-args.json").read_text())["runDir"], str(run.resolve()))
 
 
+    # ------------------------------------------------------------ gates that fail without a countable error
+
+    def test_gate_that_fails_silently_is_not_a_pass(self):
+        self.make_spec()
+        init = Path(".claude/specs/demo/init.sh")
+        base = init.read_text()
+
+        def gate(cmd, *args, ok=True):
+            init.write_text(base + f"\ngates=('test:{cmd}')\n")
+            return self.ss("run-gates", "demo", *args, ok=ok)
+
+        gate("true", "--baseline")
+        self.assertIn("test: FAIL", gate("exit 1", "--wave", "0", ok=False).stdout)  # clean before, silent failure now
+        gate("echo error a; echo error b; exit 1", "--baseline")
+        self.assertIn("test: FAIL", gate("exit 137", "--wave", "0", ok=False).stdout)  # 2 known errors before, a crash now
+        gate("echo error a; exit 1", "--wave", "0")  # fewer errors than the baseline still pass
+        gate("exit 1", "--baseline")
+        gate("exit 1", "--wave", "0")  # it failed the same silent way before the spec started
+        self.assertIn("test: FAIL", gate("echo error a; exit 1", "--wave", "0", ok=False).stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

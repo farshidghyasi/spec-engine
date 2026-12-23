@@ -104,6 +104,8 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
   fix (results file, `set-task`) is plain `wave-finish` and free. Never leave the flag out after a debugger
   run: it is what ends the loop. After 2 attempts it says STOP and prints the `wave-commit --force --fail` /
   `wave-rollback` choice: take `wave-commit --force --fail <ids>` unless the wave broke the build, then `wave-rollback`.
+- **Diff mode** compares error counts with the baseline. A gate that fails without a countable error (shown as
+  `errors -1`: crash, killed, missing command) passes only if the baseline failed the same way.
 - **Missing gates are a PROBLEM.** Add them to the spec's `init.sh` (`$SS detect-gates <spec>` tries it for
   you). `gates_off="<reason>"` there switches them off; that is the owner's choice, never yours.
 - **It never discards work.** Two problems are yours to decide, not a debugger's; both leave the files

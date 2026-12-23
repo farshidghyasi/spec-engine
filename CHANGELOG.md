@@ -35,6 +35,10 @@ Behaviour changes are marked **Changed behaviour**.
 - **Changed behaviour** Only debugger runs count towards the two attempts before STOP:
   `wave-finish --after-debugger` counts one, a plain repeat counts nothing. `execution.finish_attempts` is
   replaced by `execution.debugger_runs`; a wave opened with an older version starts at 0.
+- **Changed behaviour** A gate that fails without printing a countable error is a FAIL. Before, it counted as
+  "0 errors" and passed against a clean baseline, and against any baseline with errors. It is recorded as -1
+  and passes only if the baseline failed the same way. If such a gate already failed silently when a running
+  spec recorded its baseline, record it again: `run-gates <spec> --baseline`.
 - **Changed behaviour** `init` detects the quality gates, and `init --parent` copies the parent's.
 - **Changed behaviour** Missing gates are a PROBLEM in `wave-finish`, and `run-gates` exits 1. Before, both
   passed with "no gates configured; skipping". `gates_off="<reason>"` in `init.sh` switches gates off on purpose.
