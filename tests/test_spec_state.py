@@ -1130,5 +1130,59 @@ jobs:
         self.assertIn("test: FAIL", gate("echo error a; exit 1", "--wave", "0", ok=False).stdout)
 
 
+    # ------------------------------------------------------------ fast gates
+
+    def set_gates(self, *gates, extra=""):
+        self.ss("init", "demo")
+        init = Path(".claude/specs/demo/init.sh")
+        init.write_text(init.read_text() + "\ngates=(" + " ".join(f"'{g}'" for g in gates) + f")\n{extra}\n")
+
+    def test_gates_run_at_the_same_time(self):
+        # each gate waits for the other's file: this only passes when both run together
+        wait = "for i in $(seq 100); do test -e {0} && exit 0; sleep 0.05; done; exit 1"
+        self.set_gates("a:touch .git/a; " + wait.format(".git/b"), "b:touch .git/b; " + wait.format(".git/a"))
+        out = self.ss("run-gates", "demo", "--wave", "0").stdout
+        self.assertLess(out.index("a: PASS"), out.index("b: PASS"))  # reported in the configured order
+
+    def test_gates_can_be_kept_serial(self):
+        self.set_gates("a:sleep 0.2; touch .git/a", "b:test -e .git/a", extra="gates_serial=1")
+        self.ss("run-gates", "demo", "--wave", "0")
+
+    def test_gate_is_skipped_only_on_the_same_tree_and_command(self):
+        self.set_gates("test:echo x >> .git/runs", "bad:echo x >> .git/bad; echo error; exit 1")
+        runs = lambda f="runs": len(Path(f".git/{f}").read_text().split())
+        Path("a.ts").write_text("1")
+        self.ss("run-gates", "demo", "--wave", "0", ok=False)
+        out = self.ss("run-gates", "demo", "--wave", "0", ok=False).stdout
+        self.assertIn("test: PASS (same files as", out)
+        self.assertEqual((runs(), runs("bad")), (1, 2))  # a failure is never remembered
+        Path("a.ts").write_text("2")  # untracked file changed
+        self.ss("run-gates", "demo", "--wave", "0", ok=False)
+        self.assertEqual(runs(), 2)
+        self.ss("run-gates", "demo", "--wave", "0", "--no-cache", ok=False)
+        self.assertEqual(runs(), 3)
+        init = Path(".claude/specs/demo/init.sh")
+        init.write_text(init.read_text().replace("echo x >> .git/runs", "echo x  >> .git/runs"))
+        self.ss("run-gates", "demo", "--wave", "0", ok=False)
+        self.assertEqual(runs(), 4)
+
+    def test_gate_that_changes_files_is_not_remembered(self):
+        self.set_gates("fmt:echo x >> formatted.ts")
+        self.ss("run-gates", "demo", "--wave", "0")
+        self.assertNotIn("same files", self.ss("run-gates", "demo", "--wave", "0").stdout)
+
+    def test_gate_timeout_is_a_failure(self):
+        self.set_gates("slow:sleep 5")
+        self.assertIn("slow: FAIL", self.ss("run-gates", "demo", "--wave", "0", "--timeout", "1", ok=False).stdout)
+
+
+    def test_gates_with_the_same_name_do_not_hide_each_other(self):
+        self.set_gates("test:echo error; exit 1", "test:true")
+        for _ in range(2):
+            out = self.ss("run-gates", "demo", "--wave", "0", ok=False).stdout
+            self.assertIn("test: FAIL", out)
+            self.assertIn("GATES FAILED", out)
+
+
 if __name__ == "__main__":
     unittest.main()

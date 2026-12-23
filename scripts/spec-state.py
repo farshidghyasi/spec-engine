@@ -17,10 +17,12 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -559,7 +561,7 @@ def compute_batch(name: str, state: dict, no_parallel: bool) -> dict:
         state["execution"]["current_wave"] = w + 1
         save_state(name, state)
     shared = set(get_path(state, "parallel.shared_files") or [])
-    max_par = 1 if no_parallel else int(get_path(state, "parallel.max_parallel_agents") or 3)
+    max_par = 1 if no_parallel else int(get_path(state, "parallel.max_parallel_agents") or 8)
     sequential = [tid for tid, t in pending.items() if shared & set(t.get("files", [])) or t.get("failures", 0) >= 1]
     groups: list[list[str]] = []
     owned: list[set[str]] = []
@@ -901,7 +903,7 @@ def detect_gates() -> list[str]:
         if "typecheck" in scripts:
             g.append("typecheck:npm run typecheck")
         elif Path("tsconfig.json").exists():
-            g.append("typecheck:npx tsc --noEmit")
+            g.append("typecheck:npx tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/spec-engine.tsbuildinfo")
         if "test" in scripts:
             g.append("test:npm test")
     elif Path("pyproject.toml").exists() or Path("setup.py").exists():
@@ -951,8 +953,22 @@ def count_errors(output: str) -> int:
     return sum(1 for line in output.splitlines() if re.search(r"\berror\b|\bFAIL(ED|ING)?\b|✗", line, re.I))
 
 
+def run_gate(cmd: str, timeout: int) -> tuple[int, str, float]:
+    """Exit code, output and seconds. A timeout kills the whole process group and is exit 124."""
+    t0 = dt.datetime.now()
+    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, rc = p.communicate()[0] + f"\nerror: timed out after {timeout}s", 124
+    return rc, out or "", (dt.datetime.now() - t0).total_seconds()
+
+
 def cmd_run_gates(a) -> None:
-    """Run gates from init.sh in diff mode. Writes evidence/tests/wave-N-<gate>.txt."""
+    """Run gates from init.sh in diff mode, all at once unless init.sh sets gates_serial. A gate that exited 0
+    on exactly these files (tree id) with the same command is not run again. Writes evidence/tests/wave-N-<gate>.txt."""
     name = resolve_spec(a.spec)
     state = load_state(name)
     gates = gates_from_init(name)
@@ -969,26 +985,41 @@ def cmd_run_gates(a) -> None:
         append_log(state, "gates_skipped", details=f"gates_off: {off}" if off else "no gates configured")
         if not off and not a.baseline and not a.only:
             failures.append("no gates configured")
-    for n, c in gates:
-        if a.only and n not in a.only:
+    todo = [(n, c) for n, c in gates if not (a.only and n not in a.only) and not (n == "integration" and not a.integration)]
+    cpath = run_dir(name) / "gate-cache.json"
+    try:
+        cache = json.loads(cpath.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    tree = snapshot_tree() if todo else ""
+    hit = {(n, c): cache[f"{n}:{c}"] for n, c in todo if not (a.baseline or a.no_cache) and cache.get(f"{n}:{c}", {}).get("tree") == tree}
+    with ThreadPoolExecutor(1 if init_var(name, "gates_serial") else max(1, len(todo))) as pool:
+        jobs = {(n, c): pool.submit(run_gate, c, a.timeout) for n, c in todo if (n, c) not in hit}
+    clean = bool(jobs) and snapshot_tree() == tree  # a gate that rewrites files proves nothing about them
+    for n, c in todo:
+        if (n, c) in hit:
+            print(f"{n}: PASS (same files as at {hit[n, c]['at']}, not run again)")
+            append_log(state, "gate_passed", wave=a.wave, details=f"{n}: same tree {tree[:12]}")
             continue
-        if n == "integration" and not a.integration:
-            continue
-        r = subprocess.run(c, shell=True, capture_output=True, text=True, timeout=a.timeout)
-        out = (r.stdout or "") + (r.stderr or "")
-        (evid / f"{label}-{n}.txt").write_text(f"$ {c}\nexit={r.returncode}\n\n{out}")
+        rc, out, secs = jobs[n, c].result()
+        cache.pop(f"{n}:{c}", None)
+        if rc == 0 and clean:
+            cache[f"{n}:{c}"] = {"tree": tree, "at": now()}
+        (evid / f"{label}-{n}.txt").write_text(f"$ {c}\nexit={rc} seconds={secs:.1f}\n\n{out}")
         # -1: it failed but printed nothing countable (crash, killed, missing command). Never "0 errors"
-        errs = (count_errors(out) or -1) if r.returncode != 0 else 0
+        errs = (count_errors(out) or -1) if rc != 0 else 0
         if a.baseline:
             baseline[n] = errs
-            print(f"{n}: baseline {errs} errors (exit {r.returncode})")
+            print(f"{n}: baseline {errs} errors (exit {rc})")
             continue
         base = baseline.get(n)
-        ok = r.returncode == 0 or (base is not None and (0 < errs <= base or errs == base == -1))
-        print(f"{n}: {'PASS' if ok else 'FAIL'} (exit {r.returncode}, errors {errs}, baseline {base})")
+        ok = rc == 0 or (base is not None and (0 < errs <= base or errs == base == -1))
+        print(f"{n}: {'PASS' if ok else 'FAIL'} (exit {rc}, errors {errs}, baseline {base}, {secs:.0f}s)")
         append_log(state, "gate_passed" if ok else "gate_failed", wave=a.wave, details=f"{n}: {errs} errors (baseline {base})")
         if not ok:
             failures.append(n)
+    if jobs:
+        cpath.write_text(json.dumps(cache, indent=2) + "\n")
     # built-in secret scan on changed files
     changed = a.changed or []
     found = []
@@ -2713,7 +2744,7 @@ def main(argv: list[str] | None = None) -> None:
     add("complete", cmd_complete, help="exit 0 if all tasks completed and wired")
     add("gates", cmd_gates, help="list gates from init.sh")
     p = add("detect-gates", cmd_detect_gates, help="auto-detect gates and write to init.sh"); p.add_argument("--force", action="store_true")
-    p = add("run-gates", cmd_run_gates, help="run gates in diff mode, persist evidence"); p.add_argument("--wave", type=int); p.add_argument("--baseline", action="store_true"); p.add_argument("--only", nargs="*"); p.add_argument("--integration", action="store_true"); p.add_argument("--changed", nargs="*"); p.add_argument("--timeout", type=int, default=900)
+    p = add("run-gates", cmd_run_gates, help="run gates in diff mode, persist evidence"); p.add_argument("--wave", type=int); p.add_argument("--baseline", action="store_true"); p.add_argument("--no-cache", action="store_true", help="run gates again although they passed on these files"); p.add_argument("--only", nargs="*"); p.add_argument("--integration", action="store_true"); p.add_argument("--changed", nargs="*"); p.add_argument("--timeout", type=int, default=900)
     p = add("hook", cmd_hook, help="run hook_on_<event> from init.sh (30s timeout)"); p.add_argument("event", choices=["wave_start", "task_complete", "spec_complete"]); p.add_argument("args", nargs="*")
     p = add("tokens-add", cmd_tokens_add, help="add tokens to execution.total_tokens"); p.add_argument("n", type=int); p.add_argument("--iteration", action="store_true"); p.add_argument("--phase", help="record a dispatch: plan|threat-model|tasks|validate|execute|review|docs|..."); p.add_argument("--agent"); p.add_argument("--model"); p.add_argument("--wave", type=int); p.add_argument("--seconds", type=float); p.add_argument("--cache-read", type=int, help="cache-read tokens (recorded, not budgeted)"); p.add_argument("--cost-usd", type=float)
     add("budget-ok", cmd_budget_ok, help="exit 1 if total_tokens >= budget_cap")

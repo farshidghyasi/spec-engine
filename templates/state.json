@@ -16,7 +16,7 @@
   "waves": [],
 
   "parallel": {
-    "max_parallel_agents": 3,
+    "max_parallel_agents": 8,
     "shared_files": [],
     "generated_files": [],
     "post_merge_commands": []

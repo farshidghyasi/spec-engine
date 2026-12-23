@@ -16,6 +16,17 @@ gates=("lint:npm run lint" "typecheck:npx tsc --noEmit" "test:npm test" "integra
   `Cargo.toml`, `go.mod` or a `Makefile`.
 - Legacy variables `lint_cmd`, `typecheck_cmd`, `test_cmd`, `integration_cmd` are still read.
 
+## Speed
+
+- Gates run at the same time. `gates_serial=1` in `init.sh` runs them one by one, for gates that share a port,
+  a database or a build folder.
+- A gate that exited 0 is skipped while nothing changed: same command and same git tree id of the working tree
+  (HEAD, diff and untracked files). Failures, passes with known errors and gates that change files are never
+  remembered. Git-ignored files (`.env`, `node_modules`) and services are not part of the id; after
+  changing those use `run-gates --no-cache`.
+- `detect-gates` sets up incremental `tsc`. ESLint's `--cache` is not set by default: with type-aware rules it
+  misses errors caused by changes in other files. Add it to the gate command if you use no such rules.
+
 ## Diff mode (baseline-aware)
 
 Projects with pre-existing failures must not block on them. `spec-state run-gates --baseline` runs
