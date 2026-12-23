@@ -23,6 +23,11 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 3. Dispatch `spec-documenter` with the spec files and the output dir.
 4. List the generated documents, then `$SS phase <spec> documented`.
 
+## Agents that stop early
+
+If an agent returns nothing or a partial report, continue it once: "Agents that stop early" in
+`${CLAUDE_PLUGIN_ROOT}/references/execution-core.md`.
+
 ## Telemetry
 
 After each agent dispatch, record what the Agent/Workflow tool reported:

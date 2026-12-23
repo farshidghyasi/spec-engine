@@ -50,6 +50,11 @@ SS="python3 ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.py"
 Never call AskUserQuestion. The only decision in this command is the security gate, and it is
 expressed through `--force`.
 
+## Agents that stop early
+
+If an agent returns nothing or a partial report, continue it once: "Agents that stop early" in
+`${CLAUDE_PLUGIN_ROOT}/references/execution-core.md`.
+
 ## Telemetry
 
 After each agent dispatch, record what the Agent/Workflow tool reported:

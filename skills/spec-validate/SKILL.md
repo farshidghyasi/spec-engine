@@ -66,6 +66,11 @@ $SS phase <spec> validated                               # only on pass
 
 Status is `pass` when no ERRORs remain (including after auto-fix), otherwise `fail`.
 
+## Agents that stop early
+
+If an agent returns nothing or a partial report, continue it once: "Agents that stop early" in
+`${CLAUDE_PLUGIN_ROOT}/references/execution-core.md`.
+
 ## Telemetry
 
 After each agent dispatch, record what the Agent/Workflow tool reported:

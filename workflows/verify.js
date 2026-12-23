@@ -4,7 +4,8 @@ export const meta = {
   phases: [{ title: 'Test', detail: 'one tester per task, in parallel' }, { title: 'Review', detail: 'one Opus reviewer for the wave' }],
 }
 
-// args: { spec, wave, tasks: { [id]: { block, handoff, risk } }, ids: [taskId], diff, wiringEvidence, design, team: boolean }
+// args: { spec, wave, tasks: { [id]: { block, handoff, risk } }, ids: [taskId], diff, wiringEvidence, design, team: boolean,
+//         runDir: absolute path of the spec's run/ folder }
 // risk (from the story tiers): high -> deep review; normal -> normal review; low -> no tester, no reviewer
 // (gates, test-lint and wiring in wave-finish already cover it).
 
@@ -12,7 +13,7 @@ const TEST = {
   type: 'object',
   properties: {
     task: { type: 'string' },
-    verdict: { type: 'string', enum: ['VERIFIED', 'WIRING_FAIL', 'FUNCTIONAL_FAIL'] },
+    verdict: { type: 'string', enum: ['VERIFIED', 'WIRING_FAIL', 'FUNCTIONAL_FAIL', 'NO_REPORT'], description: 'NO_REPORT: you ran out of turns before a verdict' },
     evidence: { type: 'string', description: 'commands run and their output summaries' },
     failures: { type: 'array', items: { type: 'string' } },
     test_files: { type: 'array', items: { type: 'string' } },
@@ -37,15 +38,34 @@ const riskOf = id => args.tasks[id].risk || 'normal'
 const reviewed = args.ids.filter(id => riskOf(id) !== 'low')
 const deep = args.ids.filter(id => riskOf(id) === 'high')
 
+// An agent that hits maxTurns (or dies) gives null or throws. It gets one continuation, which starts from the
+// partial results the first run saved; a second silence is reported by the caller of this function.
+const partialFile = label => `${args.runDir || `.claude/specs/${args.spec}/run`}/wave-${args.wave}-partial-${label.replace(':', '-')}.md`
+async function untilReported(prompt, opts) {
+  const file = partialFile(opts.label)
+  const run = (p, o) => agent(p, o).catch(e => { log(`${o.label} stopped: ${e.message}`); return null })
+  const first = await run(`${prompt}\n\nPartial file (absolute path, overwrite an old one): ${file}`, opts)
+  if (first && first.verdict !== 'NO_REPORT') return first
+  log(`${opts.label} stopped without a full report; continuing it once`)
+  const again = await run([
+    `You continue an earlier run of this task that stopped before it reported. Read its partial results first: ${file}`,
+    first ? `Its last report: ${JSON.stringify(first)}` : 'It left no report. If the partial file is missing, check the checkout for finished work before you start.',
+    'Do only what is left. If the partial file names another checkout, bring that work into yours first (its commits, and `git -C <path> diff HEAD | git apply`, plus untracked files); change nothing there.',
+    '', prompt, '', `Partial file: ${file}`,
+  ].join('\n'), { ...opts, label: `${opts.label}:continue` })
+  return again || first
+}
+
 let tests = []
 if (args.team && reviewed.length) {
-  tests = (await parallel(reviewed.map(id => () => agent([
+  tests = await parallel(reviewed.map(id => () => untilReported([
     `# Spec ${args.spec}, wave ${args.wave}: verify ${id}`,
     '## Task', args.tasks[id].block,
     '## Implementer handoff', args.tasks[id].handoff || '(none)',
     '## Wiring evidence from spec-state', args.wiringEvidence,
     'Follow your Step 0 (independent wiring check) then functional and error-path testing. Return the structured result.',
-  ].join('\n\n'), { label: `test:${id}`, phase: 'Test', agentType: 'spec-engine:spec-tester', schema: TEST })))).filter(Boolean)
+  ].join('\n\n'), { label: `test:${id}`, phase: 'Test', agentType: 'spec-engine:spec-tester', schema: TEST })
+    .then(r => r ? { ...r, task: id } : { task: id, verdict: 'NO_REPORT', evidence: '', failures: [`tester stopped twice without a report; partial results: ${partialFile(`test:${id}`)}`] })))
   log(`tests: ${tests.filter(t => t.verdict === 'VERIFIED').length}/${reviewed.length} verified`)
 }
 

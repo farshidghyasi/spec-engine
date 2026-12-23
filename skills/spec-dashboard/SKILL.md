@@ -26,7 +26,8 @@ validated -> `/spec-loop <name>`; planning -> `/spec-validate <name>`; accepted 
 
 For each spec that has requirements.md, dispatch `spec-validator` (in parallel, one Agent call per spec)
 with "validate `.claude/specs/<name>/`; return pass/fail per check". Append a `Deep Validation` table
-(PASS / WARN with details / SKIP when design is missing).
+(PASS / WARN with details / SKIP when design is missing). A `VALIDATION PARTIAL` report is shown as
+PARTIAL with its `Not checked` list, never as PASS.
 
 ## --deps
 

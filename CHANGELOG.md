@@ -38,4 +38,8 @@ Behaviour changes are marked **Changed behaviour**.
 - **Changed behaviour** `init` detects the quality gates, and `init --parent` copies the parent's.
 - **Changed behaviour** Missing gates are a PROBLEM in `wave-finish`, and `run-gates` exits 1. Before, both
   passed with "no gates configured; skipping". `gates_off="<reason>"` in `init.sh` switches gates off on purpose.
+- **Changed behaviour** Agents with `maxTurns` are told their limit, save partial results under `run/` and report
+  before they are cut off. `wave.js` and `verify.js` continue a silent agent once. A tester that stays silent
+  now has the verdict `NO_REPORT`; before, it was dropped from the results. The validator stays read-only and
+  returns `VALIDATION PARTIAL` with a `Not checked` list.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.
