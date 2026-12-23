@@ -426,6 +426,10 @@ def same_wave_overlaps(tasks: dict[str, dict]) -> list[tuple[int, str, list[str]
     return [(w, f, ids) for (w, f), ids in seen.items() if len(ids) > 1]
 
 
+# <NNNN>, NNNN_x, XXXX-x, *.ts, {{name}}; route segments such as [id], [...slug], (group) and $id are real names
+PLACEHOLDER_RE = re.compile(r"[<>*?]|\{\{|(?<![A-Za-z0-9])([NX])\1{2,}(?![A-Za-z0-9])")
+
+
 def cmd_validate(a) -> None:
     """Structural checks between tasks.md and state.json. Exit 1 on any error."""
     name = resolve_spec(a.spec)
@@ -451,6 +455,9 @@ def cmd_validate(a) -> None:
                 errors.append(f"{tid}: missing field '{req}'")
         if not task_files(t):
             errors.append(f"{tid}: Files field is empty")
+        if st_tasks.get(tid, {}).get("status") not in ("completed", "skipped", "decomposed"):
+            errors += [f"{tid}: Files entry '{f}' is a placeholder or pattern; write the exact path (for a migration, the next free number)"
+                       for f in task_files(t) if PLACEHOLDER_RE.search(f)]
         wire = t["fields"].get("wire into", "").strip()
         if wire and wire.lower() != "n/a":
             target = wire.split("—")[0].split(" - ")[0].strip().strip("`")

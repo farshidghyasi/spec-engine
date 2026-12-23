@@ -26,4 +26,6 @@ Behaviour changes are marked **Changed behaviour**.
 - **Changed behaviour** `verify-wired` accepts Next.js entry files (pages, layouts, route handlers, middleware) as
   wired when the nearest package.json depends on `next`. A task that also delivers other modules still needs
   a usage of one of them. `parallel.entry_patterns` adds regexes for other frameworks.
+- **Changed behaviour** `validate` rejects placeholders and globs in a task's `Files` (`drizzle/<NNNN>_x.sql`,
+  `src/*.ts`). Before, the finished task failed with "declared files missing". Finished tasks are not checked.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.
