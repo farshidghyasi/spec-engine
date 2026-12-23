@@ -45,6 +45,12 @@ for p in sorted((ROOT / "agents").glob("*.md")):
         errors.append(f"{p}: model should be an alias, got {fm.get('model')!r}")
     if fm.get("model") == "sonnet" and not str(fm.get("maxTurns", "")).isdigit():
         errors.append(f"{p}: execution agents need an integer maxTurns")
+    if fm.get("maxTurns"):  # an agent that does not know its limit stops there without a report
+        body = p.read_text()
+        if f"You have {fm['maxTurns']} turns" not in body:
+            errors.append(f"{p}: must tell the agent its limit ('You have {fm['maxTurns']} turns')")
+        if "Write" in fm.get("tools", []) and "partial" not in body:
+            errors.append(f"{p}: must say where to save partial results")
     for t in fm.get("tools", []):
         if t.startswith("mcp__"):
             errors.append(f"{p}: references MCP tool {t} the plugin does not ship")
