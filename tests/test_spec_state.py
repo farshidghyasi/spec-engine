@@ -458,6 +458,49 @@ class SpecStateTest(unittest.TestCase):
         self.assertIn("edited", Path("package.json").read_text())
         self.assertIn("Greeting", Path("src/types.ts").read_text())
 
+    # ------------------------------------------------------------ wave-commit needs a passed finish
+
+    def head(self):
+        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+
+    def test_wave_commit_refuses_without_a_passed_finish(self):
+        run = self.open_wave()
+        self.write_types()
+        head, before = self.head(), self.state()
+        self.assertEqual(self.ss("wave-finish", "demo", ok=False).returncode, 1)  # results file missing
+        r = self.ss("wave-commit", "demo", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("wave-finish", r.stderr)
+        self.assertEqual((self.head(), self.state()), (head, before))  # nothing booked, nothing committed
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo")
+        self.ss("wave-commit", "demo")
+        self.assertEqual(self.state()["tasks"]["T-1"]["status"], "completed")
+
+    def test_wave_commit_refuses_when_the_tree_changed_after_finish(self):
+        run = self.open_wave()
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo")
+        Path(".claude/specs/demo/evidence/reviews/wave-0.md").write_text("ok\n")  # bookkeeping does not count
+        Path("src/types.ts").write_text("export interface Greeting { broken\n")
+        r = self.ss("wave-commit", "demo", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("src/types.ts", r.stderr)
+        self.write_types()  # back to the state that passed
+        self.ss("wave-commit", "demo")
+
+    def test_wave_commit_after_a_failed_finish_needs_force(self):
+        run = self.open_wave(gates='gates=("test:false")')
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo", ok=False)
+        self.assertNotEqual(self.ss("wave-commit", "demo", "--fail", "T-1", ok=False).returncode, 0)
+        self.ss("wave-commit", "demo", "--force", "--fail", "T-1")
+        st = self.state()
+        self.assertEqual(st["tasks"]["T-1"]["status"], "failed")
+        self.assertIn("wave_commit_forced", [e["event"] for e in st["audit_log"]])
+
     # ------------------------------------------------------------ telemetry
 
     def test_tokens_add_records_dispatches_and_timing_reports_them(self):
