@@ -98,6 +98,8 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
 - Next.js pages, layouts, route handlers and middleware count as wired: the framework loads them by path.
   Other modules of the same task still need a usage. For another framework set regexes:
   `$SS set <spec> parallel.entry_patterns '["^src/routes/.*\\.tsx$"]'`.
+- test-lint `depends-on-existing-rows` means: this test file imports a database client and reads through it,
+  but never creates a row. Labels, comments and test names that say "select" do not count.
 - Config-only tasks with no exports: `$SS set-task <spec> T-X --wired n/a` with a logged reason, then re-run.
 - Several failing tasks: debuggers run one at a time (they share the working tree).
 

@@ -767,7 +767,7 @@ class SpecStateTest(unittest.TestCase):
             "tests/port.test.ts": "const db = connect('postgres://app:app@localhost:5434/app')\n",
             "tests/hostport.test.ts": "const url = `http://127.0.0.1:5434`\n",
             "tests/ids.test.ts": "const userId = '3f1c2a9e-1b2c-4d5e-8f90-123456789abc'\n",
-            "tests/rows.test.ts": "const order = await db.query.orders.findFirst()\nexpect(order).toBeDefined()\n",
+            "tests/rows.test.ts": "import { db } from '../src/db/client'\nconst order = await db.query.orders.findFirst()\nexpect(order).toBeDefined()\n",
             "tests/clock.test.ts": "vi.useFakeTimers({ toFake: ['Date'] })\n",
             "tests/wait.test.ts": "jest.useFakeTimers()\nawait new Promise(r => setTimeout(r, 10))\n",
             "src/db/client.ts": "import { Pool } from 'pg'\nexport const pool = new Pool()\n",
@@ -1001,6 +1001,40 @@ jobs:
         self.assertEqual(self.validate_files("docs/<NNNN>_x.md").returncode, 1)
         self.ss("set-task", "demo", "T-3", "--status", "completed")
         self.ss("validate", "demo")
+
+
+    # ------------------------------------------------------------ depends-on-existing-rows
+
+    def rows_flagged(self, body, name="tests/x.test.tsx"):
+        Path(name).parent.mkdir(parents=True, exist_ok=True)
+        Path(name).write_text(body)
+        return "depends-on-existing-rows" in self.ss("test-lint", "demo", "--files", name, ok=False).stdout
+
+    def test_rows_rule_ignores_labels_comments_and_files_without_a_database(self):
+        self.make_spec()
+        Path("src/db").mkdir(parents=True)
+        Path("src/db/client.ts").write_text("import { Pool } from 'pg'\nexport const db = new Pool()\n")
+        self.assertFalse(self.rows_flagged("test('x', async () => { await user.click(screen.getByLabelText('Select row a')) })\n"))
+        self.assertFalse(self.rows_flagged("// select the first row\nawait user.click(el)\n"))
+        self.assertFalse(self.rows_flagged("await page.select('#a', 'b')\nconst q = z.object({}).select(x)\n"))  # no database import
+        db = "import { db } from '../src/db/client'\n"
+        self.assertFalse(self.rows_flagged(db + "// then select one: db.query.orders.findFirst()\n/* SELECT * FROM a */\nit('Select row a', () => {})\n"))
+        self.assertFalse(self.rows_flagged("import type { Pool } from 'pg'\nconst a = list.findMany()\n"))
+        self.assertFalse(self.rows_flagged("def test_a():\n    click('Select row a')\n", "tests/test_a.py"))
+
+    def test_rows_rule_still_catches_real_reads(self):
+        self.make_spec()
+        Path("src/db").mkdir(parents=True)
+        Path("src/db/client.ts").write_text("import { Pool } from 'pg'\nexport const db = new Pool()\n")
+        for imp in ("import { db } from '../src/db/client'\n", "import { db } from '@/db/client'\n", "const { Pool } = require('pg')\n",
+                    "import { PrismaClient } from '@prisma/client'\n"):
+            for read in ("await db.query.orders.findFirst()", "await db.select().from(orders)", "await db.query('SELECT * FROM orders')",
+                         "await db.query(\n  `select id from orders`)", "await db.execute(sql`select 1 from orders`)", "await sql<Row[]>`SELECT * FROM a`",
+                         "await prisma.$queryRaw`SELECT 1 FROM a`"):
+                self.assertTrue(self.rows_flagged(imp + read + "\n"), imp + read)
+        self.assertTrue(self.rows_flagged("import psycopg2\ncur.execute('SELECT * FROM orders')\n", "tests/test_b.py"))
+        self.assertTrue(self.rows_flagged('from app.db import conn\nconn.execute("""\n  SELECT * FROM orders""")\n', "tests/test_c.py"))
+        self.assertFalse(self.rows_flagged("import { db } from '@/db/client'\nawait db.insert(o)\nawait db.query('SELECT * FROM o')\n"))
 
 
 if __name__ == "__main__":

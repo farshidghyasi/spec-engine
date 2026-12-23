@@ -28,4 +28,8 @@ Behaviour changes are marked **Changed behaviour**.
   a usage of one of them. `parallel.entry_patterns` adds regexes for other frameworks.
 - **Changed behaviour** `validate` rejects placeholders and globs in a task's `Files` (`drizzle/<NNNN>_x.sql`,
   `src/*.ts`). Before, the finished task failed with "declared files missing". Finished tasks are not checked.
+- **Changed behaviour** The test-lint rule `depends-on-existing-rows` only looks at test files that import a
+  database client (a driver, an ORM, or a project module named `db`, `database`, `prisma`, `drizzle` or
+  `knex`), and only at code and at SQL handed to the database. "Select row a" in a label, comment or test
+  name no longer triggers it. Tests that get their connection from a global or another module are missed.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.
