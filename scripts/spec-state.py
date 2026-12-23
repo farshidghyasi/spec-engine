@@ -977,13 +977,14 @@ def cmd_run_gates(a) -> None:
         r = subprocess.run(c, shell=True, capture_output=True, text=True, timeout=a.timeout)
         out = (r.stdout or "") + (r.stderr or "")
         (evid / f"{label}-{n}.txt").write_text(f"$ {c}\nexit={r.returncode}\n\n{out}")
-        errs = count_errors(out) if r.returncode != 0 else 0
+        # -1: it failed but printed nothing countable (crash, killed, missing command). Never "0 errors"
+        errs = (count_errors(out) or -1) if r.returncode != 0 else 0
         if a.baseline:
             baseline[n] = errs
             print(f"{n}: baseline {errs} errors (exit {r.returncode})")
             continue
         base = baseline.get(n)
-        ok = r.returncode == 0 or (base is not None and errs <= base)
+        ok = r.returncode == 0 or (base is not None and (0 < errs <= base or errs == base == -1))
         print(f"{n}: {'PASS' if ok else 'FAIL'} (exit {r.returncode}, errors {errs}, baseline {base})")
         append_log(state, "gate_passed" if ok else "gate_failed", wave=a.wave, details=f"{n}: {errs} errors (baseline {base})")
         if not ok:
