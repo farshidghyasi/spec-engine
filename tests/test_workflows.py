@@ -20,14 +20,20 @@ const agent = async (prompt, opts) => {
   const stub = (stubs[opts.label] || []).shift()   // outcome of this call: 'throw', 'null' or fields to merge
   if (stub === 'throw') throw new Error('max turns')
   if (stub === 'null') return null
+  if (stub && stub.verdict) return { report: 'r', critical: [], counts: { critical: 0, high: 0, medium: 0 }, ...stub }
   if (stub) return { task: opts.label.split(':')[1], failed: true, committed: false, files_changed: [], ...stub }
   if (opts.label.startsWith('impl:')) return { task: opts.label.slice(5), failed: false, committed: true, files_changed: ['x'] }
   if (opts.label.startsWith('test:')) return { task: opts.label.slice(5), verdict: 'VERIFIED', evidence: '' }
   return { verdict: 'APPROVED', report: prompt, critical: [], counts: { critical: 0, high: 0, medium: 0 }, rejected_tasks: [] }
 }
+const finished = []
+const timed = async (prompt, opts) => {
+  if ((stubs[opts.label] || [])[0]?.slow) { await new Promise(r => setTimeout(r, 50)) }
+  const r = await agent(prompt, opts); finished.push(opts.label); return r
+}
 const parallel = fns => Promise.all(fns.map(f => f().catch(() => null)))
 const run = new Function('args', 'agent', 'parallel', 'log', 'return (async () => {' + src + '})()')
-run(JSON.parse(argsJson), agent, parallel, () => {}).then(result => console.log(JSON.stringify({ result, calls })))
+run(JSON.parse(argsJson), timed, parallel, () => {}).then(result => console.log(JSON.stringify({ result, calls, finished })))
 """
 
 
@@ -70,6 +76,50 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(out["calls"]), 2)
         self.assertTrue(out["result"][0]["failed"])
         self.assertIn("wave-2-partial-impl-T-1.md", out["result"][0]["notes"])
+
+    def pipeline_args(self, groups, sequential=(), **kw):
+        a = self.wave_args(groups, sequential)
+        a.update({"root": "/repo", "pre": "abc123", "cli": "python3 /p/spec-state.py", "designPath": "/repo/.claude/specs/s/design.md",
+                  "isolation": "worktree", **kw})
+        return a
+
+    def test_pipeline_reviews_each_task_and_fixes_rejections(self):
+        out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]]), {"review:T-1": [{"verdict": "REJECTED", "report": "F-1 bug"}]})
+        labels = [c["label"] for c in out["calls"]]
+        self.assertEqual(sorted(labels), ["fix:T-1", "impl:T-1", "impl:T-2", "review:T-1", "review:T-1:again", "review:T-2"])
+        by = {c["label"]: c for c in out["calls"]}
+        self.assertIn("/repo/.claude/specs/s/run/wave-2-T-1.diff", by["review:T-1"]["prompt"])
+        self.assertIn("T-2.ts", by["review:T-1"]["prompt"])  # files of the sibling task
+        self.assertIn("F-1 bug", by["fix:T-1"]["prompt"])
+        self.assertIsNone(by["fix:T-1"]["isolation"])  # it works in the implementer's worktree
+        self.assertEqual({r["task"]: r["review"]["verdict"] for r in out["result"]}, {"T-1": "APPROVED", "T-2": "APPROVED"})
+        for c in out["calls"]:
+            self.assertIn("/repo", c["prompt"])
+
+    def test_pipeline_does_not_wait_for_the_slowest_task(self):
+        out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]]), {"impl:T-2": [{"slow": True, "failed": False}]})
+        labels = [c["label"] for c in out["calls"]]
+        self.assertLess(labels.index("review:T-1"), labels.index("review:T-2"))
+        self.assertEqual(out["finished"][:3], ["impl:T-1", "review:T-1", "impl:T-2"])
+
+    def test_pipeline_skips_low_risk_and_reports_a_silent_reviewer(self):
+        a = self.pipeline_args([["T-1", "T-2"]])
+        a["tasks"]["T-1"]["risk"] = "low"
+        out = self.run_wf("wave.js", a, {"review:T-2": ["throw"], "review:T-2:retry": ["null"]})
+        self.assertEqual({r["task"]: r["review"]["verdict"] for r in out["result"]}, {"T-1": "SKIPPED_LOW_RISK", "T-2": "NO_REVIEW"})
+
+    def test_shared_checkout_uses_no_worktrees_and_no_commits(self):
+        out = self.run_wf("wave.js", self.pipeline_args([["T-1", "T-2"]], isolation="shared"))
+        impl = [c for c in out["calls"] if c["label"].startswith("impl:")]
+        self.assertEqual([c["isolation"] for c in impl], [None, None])
+        self.assertIn("Do NOT commit", impl[0]["prompt"])
+
+    def test_wave_review_after_task_reviews_only_for_high_risk(self):
+        base = {"taskReviews": True, "diffPath": "/r/w.diff", "designPath": "/r/design.md"}
+        self.assertEqual(self.run_wf("verify.js", {**self.verify_args({"T-1": "normal"}, team=False), **base})["calls"], [])
+        out = self.run_wf("verify.js", {**self.verify_args({"T-1": "high", "T-2": "normal"}, team=False), **base})
+        self.assertEqual([c["label"] for c in out["calls"]], ["review:wave-1"])
+        self.assertIn("/r/w.diff", out["calls"][0]["prompt"])
 
     def test_verify_never_drops_a_silent_tester(self):
         args = {**self.verify_args({"T-1": "normal", "T-2": "normal"}), "runDir": "/r"}
