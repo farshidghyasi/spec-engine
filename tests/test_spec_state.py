@@ -1067,5 +1067,42 @@ jobs:
         self.assertIn("attempt 1/2", self.ss("wave-finish", "demo", ok=False).stdout)
 
 
+    # ------------------------------------------------------------ gates on init
+
+    def test_init_detects_gates(self):
+        Path("package.json").write_text(json.dumps({"scripts": {"lint": "eslint .", "test": "jest"}}))
+        self.assertIn("lint, test", self.ss("init", "demo").stdout)
+        self.assertEqual(self.ss("gates", "demo").stdout.split("\n")[:2], ["lint:npm run lint", "test:npm test"])
+
+    def test_init_survives_a_broken_manifest(self):
+        Path("package.json").write_text("{ nope")
+        self.assertIn("no quality gates", self.ss("init", "demo").stdout)
+
+    def test_child_spec_inherits_the_parents_gates(self):
+        Path("package.json").write_text(json.dumps({"scripts": {"test": "jest"}}))
+        self.ss("init", "pos")
+        init = Path(".claude/specs/pos/init.sh")
+        init.write_text(init.read_text() + "\ngates=('test:echo \"$HOME\" `x` it'\"'\"'s' 'lint:true')\n")
+        self.ss("init", "pos-a", "--parent", "pos")
+        self.assertEqual(self.ss("gates", "pos-a").stdout, self.ss("gates", "pos").stdout)
+        init.write_text("gates_off='docs only'\n")
+        self.ss("init", "pos-b", "--parent", "pos")
+        self.assertIn("docs only", self.ss("run-gates", "pos-b").stdout)
+
+    def test_missing_gates_are_a_problem_unless_switched_off(self):
+        run = self.open_wave(gates="")
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        r = self.ss("wave-finish", "demo", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no quality gates", r.stdout)
+        self.assertIn("gates_off", r.stdout)
+        self.assertNotIn("dispatch spec-debugger", r.stdout)
+        self.ss("run-gates", "demo", "--only", "none", "--changed", "src/types.ts")  # secret scan alone (/spec-accept)
+        init = Path(".claude/specs/demo/init.sh")
+        init.write_text(init.read_text() + '\ngates_off="prototype, no tests yet"\n')
+        self.assertIn("prototype, no tests yet", self.ss("wave-finish", "demo").stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

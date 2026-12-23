@@ -28,7 +28,7 @@ $SS deps <spec>                        # cross-spec dependency gate
 $SS drift <spec>                       # exit 1 => referenced files changed
 $SS validate <spec>                    # tasks.md <-> state.json structure; exact paths in Files
 $SS integrity <spec>                   # warn on mismatch, then: $SS integrity <spec> --update
-$SS detect-gates <spec>                # no-op if init.sh already has gates
+$SS detect-gates <spec>                # no-op if init.sh already has gates (init detects or inherits them)
 $SS exec-start <spec>
 ```
 
@@ -89,6 +89,8 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
   fix (results file, `set-task`) is plain `wave-finish` and free. Never leave the flag out after a debugger
   run: it is what ends the loop. After 2 attempts it says STOP and prints the `wave-commit --force --fail` /
   `wave-rollback` choice: take `wave-commit --force --fail <ids>` unless the wave broke the build, then `wave-rollback`.
+- **Missing gates are a PROBLEM.** Add them to the spec's `init.sh` (`$SS detect-gates <spec>` tries it for
+  you). `gates_off="<reason>"` there switches them off; that is the owner's choice, never yours.
 - **It never discards work.** Two problems are yours to decide, not a debugger's; both leave the files
   where they are and put a copy in `run/wave-N-*.patch`:
   - *Shared file changed, no owner*: read the diff. Wanted (a finished fix, a package you installed for

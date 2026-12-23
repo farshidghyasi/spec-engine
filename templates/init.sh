@@ -15,6 +15,9 @@
 # gates=("lint:ruff check ." "typecheck:mypy ." "test:pytest")
 # gates=("lint:golangci-lint run" "test:go test ./..." "integration:./scripts/smoke.sh")
 #
+# Without gates wave-finish reports a PROBLEM. To work without them on purpose, give the reason:
+# gates_off="documentation only"
+#
 # Legacy single variables are still accepted: lint_cmd, typecheck_cmd, test_cmd, integration_cmd
 
 # ==============================================================================
