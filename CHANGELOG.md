@@ -2,7 +2,7 @@
 
 Behaviour changes are marked **Changed behaviour**.
 
-## Unreleased
+## 3.2.0 (2026-12-23)
 
 - **Changed behaviour** `wave-finish` no longer reverts edits to `parallel.shared_files` that no task of
   the wave owns. The edit stays in the tree, a copy goes to `run/wave-N-shared.patch`, and it is reported
