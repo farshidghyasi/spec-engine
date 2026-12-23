@@ -23,6 +23,8 @@ every gate once before execution starts and records the error count per gate in
 `state.json.quality_gates.baseline_errors`. Later runs fail a gate only when it exits non-zero **and**
 its error count exceeds the baseline. `scripts/spec-loop.sh` records the baseline automatically;
 in-session orchestration does it in execution-core Step 0.
+A gate that fails without printing a countable error (crash, killed, missing command) is recorded as -1 and
+passes only if the baseline failed the same way.
 
 Error count = lines matching `error`, `FAIL`, `FAILED`, `FAILING` or `✗` (case-insensitive).
 That is a heuristic; when a tool supports file arguments or JSON output and you need precision,
