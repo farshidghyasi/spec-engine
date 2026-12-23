@@ -1098,6 +1098,7 @@ jobs:
         self.assertIn("no quality gates", r.stdout)
         self.assertIn("gates_off", r.stdout)
         self.assertNotIn("dispatch spec-debugger", r.stdout)
+        self.ss("run-gates", "demo", "--only", "none", "--changed", "src/types.ts")  # secret scan alone (/spec-accept)
         init = Path(".claude/specs/demo/init.sh")
         init.write_text(init.read_text() + '\ngates_off="prototype, no tests yet"\n')
         self.assertIn("prototype, no tests yet", self.ss("wave-finish", "demo").stdout)

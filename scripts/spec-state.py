@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -262,6 +263,23 @@ def cmd_init(a) -> None:
     append_log(state, "spec_initialized", quick=bool(a.quick))
     save_state(name, state)
     print(f"initialized {d}")
+    off = init_var(a.parent, "gates_off") if a.parent else ""
+    gates = [f"{n}:{c}" for n, c in gates_from_init(a.parent)] if a.parent else []
+    if off:
+        with (d / "init.sh").open("a") as fh:
+            fh.write(f"\n# from parent spec {a.parent}\ngates_off={shlex.quote(off)}\n")
+        print(f"gates switched off, as in {a.parent}: {off}")
+        return
+    origin = f"from parent spec {a.parent}" if gates else "auto-detected by spec-state"
+    try:
+        gates = gates or detect_gates()
+    except (json.JSONDecodeError, OSError):
+        gates = []  # unreadable package.json: reported as missing gates below
+    if gates:
+        write_gates(name, gates, origin)
+        print(f"gates ({origin}): " + ", ".join(g.split(":", 1)[0] for g in gates))
+    else:
+        print(NO_GATES.format(name=name))
 
 
 def cmd_get(a) -> None:
@@ -906,6 +924,15 @@ def detect_gates() -> list[str]:
     return g
 
 
+NO_GATES = ("no quality gates configured or detected. Add gates=(\"test:<command>\") to .claude/specs/{name}/init.sh, run "
+            "spec-state detect-gates {name}, or switch them off on purpose with gates_off=\"<reason>\" in that file")
+
+
+def write_gates(name: str, gates: list[str], origin: str) -> None:
+    init = spec_dir(name) / "init.sh"
+    init.write_text(init.read_text().rstrip("\n") + f"\n\n# {origin}\ngates=({' '.join(shlex.quote(g) for g in gates)})\n")
+
+
 def cmd_detect_gates(a) -> None:
     name = resolve_spec(a.spec)
     existing = gates_from_init(name)
@@ -916,9 +943,7 @@ def cmd_detect_gates(a) -> None:
     if not g:
         print("no quality gates detected; edit init.sh to add gates=(...)")
         return
-    init = spec_dir(name) / "init.sh"
-    arr = " ".join(json.dumps(x) for x in g)
-    init.write_text(init.read_text().rstrip("\n") + f"\n\n# auto-detected by spec-state\ngates=({arr})\n")
+    write_gates(name, g, "auto-detected by spec-state")
     print("configured gates: " + ", ".join(g))
 
 
@@ -939,8 +964,11 @@ def cmd_run_gates(a) -> None:
     label = "baseline" if a.baseline else f"wave-{a.wave if a.wave is not None else current_wave_index(state)}"
     failures: list[str] = []
     if not gates:
-        print("no gates configured (init.sh); skipping")
-        append_log(state, "gates_skipped", details="no gates configured")
+        off = init_var(name, "gates_off")
+        print(f"gates switched off (init.sh): {off}" if off else "gates: MISSING. " + NO_GATES.format(name=name))
+        append_log(state, "gates_skipped", details=f"gates_off: {off}" if off else "no gates configured")
+        if not off and not a.baseline and not a.only:
+            failures.append("no gates configured")
     for n, c in gates:
         if a.only and n not in a.only:
             continue
@@ -1452,7 +1480,9 @@ def cmd_wave_finish(a) -> None:
         problems.append("test-lint (these fail in CI, not locally):\n" + "\n".join("  " + x for x in found))
     g = self_cmd("run-gates", name, "--wave", str(w), *(["--changed", *changed] if changed else []))
     gate_out = g.stdout.strip()
-    if g.returncode != 0:
+    if "gates: MISSING." in gate_out:
+        decisions.append(NO_GATES.format(name=name))
+    if g.returncode != 0 and not gate_out.endswith("GATES FAILED: no gates configured"):
         problems.append(f"gates failed (evidence in {spec_dir(name) / 'evidence/tests'}):\n{gate_out}")
     wiring_fail, wiring_out = [], ""
     if live:
@@ -1486,7 +1516,7 @@ def cmd_wave_finish(a) -> None:
         return
     print("\nPROBLEMS:\n" + "\n\n".join(decisions + problems))
     if decisions:
-        print("\nNEXT: decide on the uncommitted or unowned work above yourself first (no debugger for that)"
+        print("\nNEXT: settle the points above that need your decision first (no debugger for those)"
               + ("; then handle the other problems." if problems else f", then re-run: spec-state wave-finish {name}"))
     if not problems:
         sys.exit(1)

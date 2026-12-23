@@ -35,4 +35,7 @@ Behaviour changes are marked **Changed behaviour**.
 - **Changed behaviour** Only debugger runs count towards the two attempts before STOP:
   `wave-finish --after-debugger` counts one, a plain repeat counts nothing. `execution.finish_attempts` is
   replaced by `execution.debugger_runs`; a wave opened with an older version starts at 0.
+- **Changed behaviour** `init` detects the quality gates, and `init --parent` copies the parent's.
+- **Changed behaviour** Missing gates are a PROBLEM in `wave-finish`, and `run-gates` exits 1. Before, both
+  passed with "no gates configured; skipping". `gates_off="<reason>"` in `init.sh` switches gates off on purpose.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.
