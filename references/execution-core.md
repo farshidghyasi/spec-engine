@@ -79,8 +79,8 @@ In task order it merges each worktree branch (a conflict aborts that merge and f
 which re-runs sequentially next wave), removes merged worktrees, fails tasks with no result, no changes or
 missing files, reports edits to `parallel.shared_files` that no task in the wave owns, runs
 `parallel.post_merge_commands`, the gates in diff mode with the secret scan, and `verify-wired` on the
-surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main tree is kept and
-committed by `wave-commit`.
+surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main tree is kept;
+`wave-commit` commits the wave's part of it.
 
 - Exit 0: go to Step 4.
 - Exit 1: it prints the problems and the next action. Dispatch `spec-debugger` with them (gate
@@ -115,7 +115,11 @@ committed by `wave-commit`.
 4. `$SS wave-commit <spec> [--fail <ids still rejected>]`: marks tasks completed (wired yes/n/a) or
    failed, clears the batch and makes the single wave commit. It refuses unless the last `wave-finish`
    passed on exactly the present files: after any later change (tests a tester wrote, a debugger fix)
-   run `wave-finish` again. `--force` overrides this and is logged; use it only after a STOP. Then `$SS hook <spec> task_complete T-X completed`
+   run `wave-finish` again. `--force` overrides this and is logged; use it only after a STOP.
+   It commits only files the wave's tasks own or reported, kept shared files, post-merge output and this
+   spec's own folder. `wave-finish` and `wave-commit` list everything else: add what belongs to the wave
+   (a debugger's extra file, the testers' `test_files`) with `--include <file> ...`, leave other people's
+   files alone. Then `$SS hook <spec> task_complete T-X completed`
    per completed task and `$SS progress <spec> "Wave N done" "<done>/<total>"`.
 5. **Docs for the wave**: if a completed task changed user-facing behaviour (UI, API, CLI, config),
    dispatch `spec-documenter` in incremental mode with the one-line task summaries
