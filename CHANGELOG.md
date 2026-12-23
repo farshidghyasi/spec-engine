@@ -2,6 +2,16 @@
 
 Behaviour changes are marked **Changed behaviour**.
 
+## Unreleased
+
+- **Changed behaviour** Gates run at the same time (`gates_serial=1` in `init.sh` for the old order), and a gate
+  that passed is skipped while no file changed (`run-gates --no-cache` runs it anyway). A gate that times out is
+  a FAIL; before, it crashed `run-gates`.
+- **Changed behaviour** Up to 8 tasks of a wave run at once in new specs (was 3; the setting is
+  `parallel.max_parallel_agents`). The old limit split a wave of 10 independent tasks into four groups that
+  waited for each other. Running specs keep their stored value.
+- New specs get an incremental `tsc` gate.
+
 ## 3.2.0 (2026-12-23)
 
 - **Changed behaviour** `wave-finish` no longer reverts edits to `parallel.shared_files` that no task of

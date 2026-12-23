@@ -8,7 +8,9 @@
 # ==============================================================================
 # QUALITY GATES
 # ==============================================================================
-# Array of "name:command". Gates run in this order after every wave.
+# Array of "name:command". All gates run at the same time after every wave, and a gate that passed is
+# not run again while no file changed. If your gates disturb each other (same port, same build folder):
+# gates_serial=1
 # A gate named "integration" only runs post-wave (smoke test), never per task.
 #
 # gates=("lint:npm run lint" "typecheck:npx tsc --noEmit" "test:npm test")
