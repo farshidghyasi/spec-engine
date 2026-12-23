@@ -1262,7 +1262,7 @@ jobs:
         found = {}
         for n, imp in (("helper", "../e2e/helpers/event"), ("reader", "../e2e/helpers/read"), ("code", "../src/service")):
             Path(f"tests/{n}.test.ts").write_text(body.format(imp))
-            found[n] = "depends-on-existing-rows" in self.ss("test-lint", "demo", f"tests/{n}.test.ts", ok=False).stdout
+            found[n] = "depends-on-existing-rows" in self.ss("test-lint", "demo", "--files", f"tests/{n}.test.ts", ok=False).stdout
         # production code that writes proves nothing about the rows this test reads
         self.assertEqual(found, {"helper": False, "reader": True, "code": True})
 
@@ -1274,8 +1274,8 @@ jobs:
         Path("src/helper.ts").write_text('import { db } from "./db"\nexport const h = db\n')
         Path("src/ok.tsx").write_text('"use client"\nimport { save } from "./actions"\nimport type { Row } from "./db"\nexport const B = save\n')
         Path("src/bad.tsx").write_text('"use client"\nimport { h } from "./helper"\nexport const B = h\n')
-        self.assertNotIn("server-import", self.ss("test-lint", "demo", "src/ok.tsx", ok=False).stdout)
-        self.assertIn("src/bad.tsx: server-import-in-client", self.ss("test-lint", "demo", "src/bad.tsx", ok=False).stdout)
+        self.assertNotIn("server-import", self.ss("test-lint", "demo", "--files", "src/ok.tsx", ok=False).stdout)
+        self.assertIn("src/bad.tsx: server-import-in-client", self.ss("test-lint", "demo", "--files", "src/bad.tsx", ok=False).stdout)
 
     def test_init_accepts_a_folder_without_spec_files(self):
         Path(".claude/specs/demo/run").mkdir(parents=True)
@@ -1288,6 +1288,35 @@ jobs:
             Path(f".claude/specs/demo/{f}").write_text("mine\n")
             self.assertEqual(self.ss("init", "demo", ok=False).returncode, 1, f)
             self.assertEqual(Path(f".claude/specs/demo/{f}").read_text(), "mine\n")
+
+
+    def test_a_task_that_only_deletes_needs_no_wiring(self):
+        run = self.open_wave()
+        Path("src").mkdir()
+        Path("src/types.ts").write_text("export const old = 1\n")
+        self.commit_all("old file")
+        pre = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.ss("set", "demo", "execution.pre_wave_sha", pre)
+        self.ss("set-task", "demo", "T-1", "--wired", "pending")
+        Path("src/types.ts").unlink()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo")
+        self.assertEqual(self.state()["tasks"]["T-1"]["wired"], "n/a")
+
+    def test_a_task_without_changes_needs_a_reason_and_a_review(self):
+        run = self.open_wave()
+        self.write_types()
+        self.commit_all("already there")
+        res = run / "wave-0-results.json"
+        ok = {"verdict": "APPROVED", "report": "criteria hold", "critical": [], "counts": {}}
+        for kw, passes in (({}, False), ({"no_change": "already there"}, False),
+                           ({"no_change": "already there", "review": {**ok, "verdict": "NO_REVIEW"}}, False), ({"review": ok}, False),
+                           ({"no_change": "already there", "review": ok}, True)):
+            self.ss("set-task", "demo", "T-1", "--status", "in_progress")
+            res.write_text(json.dumps([self.result("T-1", [], **kw)]))
+            out = self.ss("wave-finish", "demo", ok=False).stdout
+            self.assertEqual("failed: -" in out, passes, f"{kw}\n{out}")
+        self.assertIn("T-1 needed no change: already there", out)
 
 
 if __name__ == "__main__":

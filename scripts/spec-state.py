@@ -237,13 +237,17 @@ def rewrite_task_field(name: str, tid: str, field: str, value: str) -> None:
 
 # ---------------------------------------------------------------- commands
 
+SPEC_FILES = ("state.json", "init.sh", "requirements.md", "design.md", "tasks.md", "decisions.json", "decisions.md")
+
+
 def cmd_init(a) -> None:
     name = a.spec
     if not SPEC_NAME_RE.match(name):
         die(f"invalid spec name '{name}'")
     d = spec_dir(name)
-    if d.exists() and not a.force:
-        die(f"{d} already exists (use --force to overwrite)")
+    mine = [f for f in SPEC_FILES if (d / f).exists()]
+    if mine and not a.force:
+        die(f"{d} already has {', '.join(mine)} (use --force to overwrite)")
     d.mkdir(parents=True, exist_ok=True)
     for sub in ("evidence/screenshots", "evidence/reviews", "evidence/tests", "handoffs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
@@ -1457,9 +1461,15 @@ def cmd_wave_finish(a) -> None:
         if r is None:
             fail(tid, "no implementer result")
             continue
-        if r.get("failed") or not r.get("files_changed"):
+        idle = (r.get("no_change") or "").strip() if not r.get("files_changed") else ""
+        if idle and (r.get("review") or {}).get("verdict") not in ("APPROVED", "SKIPPED_LOW_RISK"):
+            fail(tid, f"changed nothing ({idle}) and no reviewer confirmed that")
+            continue
+        if r.get("failed") or not (r.get("files_changed") or idle):
             fail(tid, r.get("notes") or "implementer reported failure or changed no files")
             continue
+        if idle:
+            notes.append(f"{tid} needed no change: {idle}")
         br, wt = r.get("branch") or "", r.get("worktree") or ""
         isolated = bool(br) and br != here and wt and Path(wt).resolve() != Path(top).resolve()
         if isolated and git_run("rev-parse", "--verify", "--quiet", br).returncode == 0:
@@ -1493,6 +1503,17 @@ def cmd_wave_finish(a) -> None:
         summ = (r.get("notes") or "").strip().splitlines()
         tasks[tid]["summary"] = (summ[0] if summ else ", ".join(r.get("files_changed", [])))[:200]
         missing = [f for f in tasks[tid].get("files", []) if not Path(f).exists()]
+        told = set(ex["reported"].get(tid, [])) | set((ex.get("merged_files") or {}).get(tid, []))
+        gone = [f for f in missing if f in told and pre and git_run("cat-file", "-e", f"{pre}:{f}").returncode == 0]
+        skipped = {x["file"]: x["why"].strip() for x in r.get("not_created") or [] if x.get("file") in missing and (x.get("why") or "").strip()}
+        if gone:
+            notes.append(f"{tid} deleted: {', '.join(gone)}")
+            if len(gone) == len(tasks[tid]["files"]):  # nothing left that could be used
+                tasks[tid]["wired"] = "n/a"
+                rewrite_task_field(name, tid, "Wired", "n/a")
+        if skipped:
+            notes.append(f"{tid} not created: " + "; ".join(f"{f} ({why})" for f, why in skipped.items()))
+        missing = [f for f in missing if f not in gone and f not in skipped]
         if missing:
             fail(tid, "declared files missing: " + ", ".join(missing))
     save_state(name, state)
@@ -2286,6 +2307,8 @@ SERVER_ONLY_MODULES = re.compile(r"^(node:)?(fs|fs/promises|child_process|net|tl
                                  r"mongodb|mongoose|ioredis|redis|@prisma/client|drizzle-orm/(node-postgres|postgres-js|mysql2|better-sqlite3)|"
                                  r"server-only|@neondatabase/serverless)$")
 IMPORT_RE = re.compile(r"""(?:import\s[^'"]*?from\s*|import\s*\(\s*|require\s*\(\s*|export\s[^'"]*?from\s*|import\s+)['"]([^'"]+)['"]""")
+TYPE_IMPORT_RE = re.compile(r"(import|export)\s+type\b(?!\s*(,|from\b))")
+USE_SERVER_RE = re.compile(r"""(\s|//[^\n]*\n|/\*.*?\*/)*['"]use server['"]""", re.S)
 LINT_RULES = [
     ("hardcoded-db-url", re.compile(r"\b(postgres(ql)?|mysql|mongodb(\+srv)?|redis)://[^\s'\"`]+"),
      "hard-coded database URL; read process.env.DATABASE_URL (CI sets its own)"),
@@ -2310,6 +2333,8 @@ DB_READ_RE = re.compile(r"\b(findFirst|findUnique|findMany|selectFrom)\b|\.selec
 RAW_SQL_RE = re.compile(r"(?:\bsql\b|\$queryRaw(?:Unsafe)?|\.(?:query|execute|raw|unsafe|prepare|fetch|fetchrow|fetchval|scalars?))"
                         r"\s*(?:<[^`(]*>)?\s*\(?\s*(?:(?:sql|text)\s*\(?\s*)?[rf]?[\"'`]+\s*(?:select|with)\s", re.I)
 DB_WRITE_RE = re.compile(r"\b(insert|create|createMany|upsert|seed|INSERT\s|factory|fixture)", re.I)
+
+TEST_HELPER_RE = re.compile(r"(^|/)(e2e|cypress|playwright|test-?utils?|testing)/|(^|/|[.-])(factor(y|ies)|fixtures?|seeds?)([./-]|$)", re.I)
 
 
 def resolve_import(src: Path, spec: str) -> Path | None:
@@ -2336,12 +2361,17 @@ def server_import_chain(start: Path, depth: int = 6) -> list[str] | None:
                 text = f.read_text(errors="ignore")
             except OSError:
                 continue
-            for spec in IMPORT_RE.findall(text):
+            for m in IMPORT_RE.finditer(text):
+                spec = m.group(1)
+                if TYPE_IMPORT_RE.match(m.group(0)):
+                    continue  # erased at compile time
                 if SERVER_ONLY_MODULES.match(spec):
                     return chain + [spec]
                 r = resolve_import(f, spec)
                 if r and r.resolve() not in seen:
                     seen.add(r.resolve())
+                    if USE_SERVER_RE.match(r.read_text(errors="ignore")):
+                        continue  # server actions: the client gets a stub, not the module
                     nxt.append((r, chain + [str(r)]))
         frontier = nxt
     return None
@@ -2356,9 +2386,21 @@ def reads_database(p: Path, text: str) -> bool:
     if kind == "py":
         imports = bool(PY_DB_IMPORT_RE.search(live))
     else:
-        specs = [m.group(1) for m in IMPORT_RE.finditer(live) if not re.match(r"(import|export)\s+type\b", m.group(0))]
+        specs = [m.group(1) for m in IMPORT_RE.finditer(live) if not TYPE_IMPORT_RE.match(m.group(0))]
         imports = any(DB_MODULE_RE.search(s) for s in specs)
     return imports and bool(DB_READ_RE.search(code) or RAW_SQL_RE.search(live))
+
+
+def helper_writes(p: Path, text: str) -> bool:
+    """A test helper this file imports directly creates rows. Production code does not count: that it can
+    write says nothing about the rows the test reads."""
+    # ponytail: one level, and any write in the helper file counts, also one this test does not call
+    for spec in IMPORT_RE.findall(text):
+        h = resolve_import(p, spec)
+        rel = os.path.relpath(h) if h else ""
+        if rel and (is_test_path(Path(rel)) or TEST_HELPER_RE.search(rel)) and DB_WRITE_RE.search(h.read_text(errors="ignore")):
+            return True
+    return False
 
 
 def lint_files(files: list[str]) -> list[str]:
@@ -2377,7 +2419,7 @@ def lint_files(files: list[str]) -> list[str]:
                 out.append(f"{f}: {LINT_RULES[3][0]}: {LINT_RULES[3][2]}")
             if re.search(r"useFakeTimers", text) and re.search(r"new Promise\([^)]*setTimeout", text):
                 out.append(f"{f}: real-wait-under-fake-timers: awaits a real setTimeout while timers are faked")
-            if reads_database(p, text) and not DB_WRITE_RE.search(text):
+            if reads_database(p, text) and not DB_WRITE_RE.search(text) and not helper_writes(p, text):
                 out.append(f"{f}: depends-on-existing-rows: reads the database but never creates its own rows")
         elif CLIENT_MARK_RE.search(text):
             chain = server_import_chain(p)
