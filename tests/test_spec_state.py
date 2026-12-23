@@ -550,6 +550,76 @@ class SpecStateTest(unittest.TestCase):
         hook.unlink()
         self.ss("wave-commit", "demo")
 
+    # ------------------------------------------------------------ code of failed tasks
+
+    def open_wave_1(self):
+        """Wave 1 (T-2, T-3) open: T-2 done in the main tree, T-3 merged from its branch but unwired."""
+        run = self.open_wave()
+        self.write_types()
+        (run / "wave-0-results.json").write_text(json.dumps([self.result("T-1", ["src/types.ts"])]))
+        self.ss("wave-finish", "demo")
+        self.ss("wave-commit", "demo")
+        self.ss("wave-start", "demo")
+        wt = self.add_worktree("impl-T-3")
+        (wt / "src/util.ts").write_text("export const half = 1;\n")
+        (wt / "src/extra.ts").write_text("export const undeclared = 1;\n")  # neither declared nor reported
+        subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "T-3"], check=True)
+        Path("src/service.ts").write_text("export function greet(): string { return 'hi' }\n")
+        Path("src/app.ts").write_text("import { greet } from './service';\nconsole.log(greet());\n")
+        Path("tests").mkdir()
+        Path("tests/service.test.ts").write_text("// test\n")
+        (run / "wave-1-results.json").write_text(json.dumps([
+            self.result("T-2", ["src/service.ts", "src/app.ts"]),
+            self.result("T-3", ["src/util.ts"], committed=True, branch="impl-T-3", worktree=str(wt))]))
+        self.assertIn("wiring failed: T-3", self.ss("wave-finish", "demo", ok=False).stdout)
+        return run
+
+    def tracked(self):
+        return set(subprocess.run(["git", "ls-tree", "-r", "--name-only", "HEAD"], capture_output=True, text=True).stdout.split("\n"))
+
+    def test_wave_commit_leaves_out_failed_code_and_the_retry_continues(self):
+        run = self.open_wave_1()
+        out = self.ss("wave-commit", "demo", "--force", "--fail", "T-3").stdout
+        self.assertIn("src/service.ts", self.tracked())
+        self.assertNotIn("src/util.ts", self.tracked())  # although its branch had been merged
+        self.assertNotIn("src/extra.ts", self.tracked())
+        self.assertTrue(Path("src/util.ts").exists())  # still there for the retry
+        self.assertIn("src/util.ts", out)
+        self.assertIn("half", (run / "wave-1-T-3.patch").read_text())
+        # its files do not block the retry; other dirt still does
+        self.ss("check-clean", "demo")
+        Path("stray.txt").write_text("x")
+        r = self.ss("wave-start", "demo", ok=False)
+        self.assertIn("stray.txt", r.stdout)
+        self.assertNotIn("src/util.ts", r.stdout)
+        os.remove("stray.txt")
+        self.ss("wave-start", "demo")
+        Path("src/app.ts").write_text(Path("src/app.ts").read_text() + "import { half } from './util';\nconsole.log(half);\n")
+        (run / "wave-1-results.json").write_text(json.dumps([self.result("T-3", ["src/util.ts", "src/extra.ts", "src/app.ts"])]))
+        self.ss("wave-finish", "demo")
+        self.ss("wave-commit", "demo")
+        self.assertIn("src/util.ts", self.tracked())
+        self.assertEqual(self.state()["execution"]["left_out"], {})
+
+    def test_failed_code_is_committed_only_on_request(self):
+        self.open_wave_1()
+        self.ss("wave-commit", "demo", "--force", "--fail", "T-3", "--include-failed")
+        self.assertIn("src/util.ts", self.tracked())
+        self.ss("check-clean", "demo")
+
+    def test_left_out_code_of_a_skipped_task_blocks_until_cleared(self):
+        run = self.open_wave_1()
+        self.ss("wave-commit", "demo", "--force", "--fail", "T-3")
+        self.ss("set-task", "demo", "T-3", "--status", "skipped")
+        r = self.ss("check-clean", "demo", ok=False)
+        self.assertIn("src/util.ts (left by T-3)", r.stdout)
+        Path("src/util.ts").write_text("export const half = 2;\n")
+        self.ss("clear-failed", "demo", "T-3")
+        self.assertFalse(Path("src/util.ts").exists())
+        self.assertIn("half = 2", (run / "wave-1-T-3.patch").read_text())
+        self.ss("check-clean", "demo")
+
     # ------------------------------------------------------------ telemetry
 
     def test_tokens_add_records_dispatches_and_timing_reports_them(self):
