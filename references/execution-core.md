@@ -119,7 +119,9 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
    It commits only files the wave's tasks own or reported, kept shared files, post-merge output and this
    spec's own folder. `wave-finish` and `wave-commit` list everything else: add what belongs to the wave
    (a debugger's extra file, the testers' `test_files`) with `--include <file> ...`, leave other people's
-   files alone. Then `$SS hook <spec> task_complete T-X completed`
+   files alone. **Code of failed tasks is not committed**: it stays in the working tree for the retry, with
+   a copy in `run/wave-N-T-X.patch`. Files a finished task also needs are committed and named.
+   `--include-failed` commits all of it. Then `$SS hook <spec> task_complete T-X completed`
    per completed task and `$SS progress <spec> "Wave N done" "<done>/<total>"`.
 5. **Docs for the wave**: if a completed task changed user-facing behaviour (UI, API, CLI, config),
    dispatch `spec-documenter` in incremental mode with the one-line task summaries
@@ -131,6 +133,8 @@ surviving tasks (results in `tasks.<id>.wiring`). Uncommitted work in the main t
    `AUTO-SKIP`. Otherwise dispatch `spec-tasker` to split it into 2-3 tasks with non-overlapping
    Files, new IDs after the max existing, `decomposed_from: T-X`; set the original's `Status` to
    `decomposed` in tasks.md, `$SS set <spec> tasks.T-X.decomposed true`, `$SS sync-tasks`, `$SS integrity --update`.
+   In both cases run `$SS clear-failed <spec> T-X`: it undoes the uncommitted code the task left behind
+   (a patch is kept) so that the next wave can start.
 
 Any stop (crash, interrupt, STOP) leaves the wave open; `$SS wave-start <spec>` reports exactly how to
 resume it.

@@ -19,4 +19,8 @@ Behaviour changes are marked **Changed behaviour**.
   (`--include <file> ...` adds some of them). Files other people staged stay staged and out of the commit.
 - `wave-commit` leaves the wave open and the state untouched when git refuses the commit (for example a
   failing pre-commit hook). Before, the tasks were booked although nothing was committed.
+- **Changed behaviour** `wave-commit` leaves the code of failed tasks out of the commit, also when their branch
+  was already merged. The code stays in the working tree for the retry, with a copy in
+  `run/wave-N-T-x.patch`, and does not block `wave-start` or `spec-loop.sh`. `--include-failed` commits it.
+  New commands: `check-clean`, and `clear-failed <spec> T-x` for tasks that were skipped or split.
 - **Changed behaviour** `wave-rollback` saves what it undoes to `run/wave-N-rollback.patch` first.
